@@ -1,0 +1,211 @@
+/**
+ * @fileoverview Resolve Tankan survey dimensions and retrieve their native-frequency observations.
+ * @module mcp-server/tools/definitions/boj-get-tankan
+ */
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { runBojObservations } from '@/services/boj-observations.js';
+import { getCatalog } from '@/services/boj-runtime.js';
+import {
+  decodeTankan,
+  TANKAN_REFERENCE,
+  type TankanDimension,
+} from '@/services/boj-tankan-codebook.js';
+import {
+  observationFields,
+  observationOutput,
+  observationSeries,
+} from '../boj-observation-schemas.js';
+import { optionalText } from '../boj-schemas.js';
+
+const aliases: Partial<Record<TankanDimension, Record<string, string>>> = {
+  size: { large: '1', medium: '2', small: '3', all: '0' },
+  series_type: {
+    di: 'G',
+    level: 'A',
+    'yen level': 'A',
+    'reporting companies': 'B',
+    'year-on-year change': 'C',
+    'revision rate': '2',
+    'answer shares': 'F',
+  },
+  aggregation: { simple: 'F', 'simple aggregate': 'F', 'population estimate': 'G' },
+  frequency: { q: 'CQ', quarterly: 'CQ', 'fiscal half': 'FH', 'fiscal year': 'FY' },
+  horizon: { actual: '0', march: '5', june: '4', september: '3', december: '2' },
+  industry: { manufacturers: '1000', nonmanufacturers: '2000', nonmanufacturing: '2000' },
+};
+function selector(dimension: TankanDimension, input: string) {
+  const key = input.trim().toLowerCase();
+  const shortcuts = aliases[dimension];
+  const shortcut = shortcuts && Object.hasOwn(shortcuts, key) ? shortcuts[key] : undefined;
+  if (shortcut !== undefined) return shortcut;
+  const candidates = [
+    ...new Set(
+      TANKAN_REFERENCE.filter(
+        (entry) =>
+          entry.dimension === dimension &&
+          (entry.code.toLowerCase() === key || entry.label.toLowerCase() === key),
+      ).map((entry) => entry.code),
+    ),
+  ];
+  if (candidates.length === 1 && candidates[0]) return candidates[0];
+  throw validationError(
+    `Choose a published ${dimension} code from boj_list_reference with topic tankan_codes and dimension ${dimension}.`,
+    {
+      reason: 'invalid_tankan_dimension',
+      dimension,
+      recovery: {
+        hint: `Use boj_list_reference with topic tankan_codes and dimension ${dimension} to find a published code.`,
+      },
+    },
+  );
+}
+const component = z
+  .object({
+    code: z.string().describe('BOJ positional component.'),
+    label: z.string().optional().describe('Published meaning when known.'),
+  })
+  .describe('Tankan dimension code and meaning.');
+const decoded = z
+  .object({
+    aggregation: component,
+    industry: component,
+    item: component,
+    series_type: component,
+    frequency: component,
+    horizon: component,
+    size: component,
+    detail_item: component,
+  })
+  .describe('Decoded BOJ Tankan series code.');
+export const bojGetTankan = tool('boj_get_tankan', {
+  description:
+    'Retrieve Tankan survey observations by item, industry, enterprise size and horizon. Defaults to four headline business conditions DIs for large manufacturers and nonmanufacturers. Browse published codes with boj_list_reference and topic tankan_codes.',
+  annotations: {
+    readOnlyHint: false,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  input: z.object({
+    ...observationFields,
+    item: optionalText(
+      'Survey item code or published label. Defaults to business conditions (601).',
+    ),
+    industries: z
+      .array(z.string().describe('Industry code or label.'))
+      .min(1)
+      .default(['1000', '2000'])
+      .describe('Industries to include; defaults to manufacturing and nonmanufacturing.'),
+    sizes: z
+      .array(z.string().describe('Size code or label.'))
+      .min(1)
+      .default(['1'])
+      .describe('Enterprise sizes: all, large, medium, small, or their BOJ codes.'),
+    horizons: z
+      .array(z.string().describe('Actual/forecast code or label.'))
+      .min(1)
+      .default(['0', '1'])
+      .describe(
+        'Actual or forecast variants. Defaults to actual (0) and forecast (1). Select a forecast month code for annual projections from boj_list_reference with topic tankan_codes.',
+      ),
+    series_type: optionalText(
+      'Series type, e.g. DI, level, or a published code. Defaults to G (DI).',
+    ),
+    frequency: optionalText(
+      'Quarterly (Q or CQ), fiscal half (FH), or fiscal year (FY). Defaults to Q.',
+    ),
+    aggregation: optionalText('Simple aggregate (F, default) or population estimate (G).'),
+    detail_item: optionalText('Three-digit detail item code, default 000.'),
+    include_discontinued: z
+      .boolean()
+      .default(false)
+      .describe('Include series marked discontinued.'),
+  }),
+  output: observationOutput.extend({
+    series: z
+      .array(
+        observationSeries
+          .extend({ dimensions: decoded })
+          .describe('One Tankan series with decoded survey dimensions and observations.'),
+      )
+      .optional()
+      .describe('Selected survey series with dimension labels and their observations.'),
+  }),
+  errors: [
+    {
+      reason: 'cursor_expired',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The catalog revision changed or the observation window expired.',
+      recovery: 'Repeat the original call without a cursor.',
+    },
+    {
+      reason: 'cursor_mismatch',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The cursor is invalid for this traversal.',
+      recovery: 'Repeat the original observation call without a cursor.',
+    },
+    {
+      reason: 'invalid_period',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A date bound is invalid or the window is reversed.',
+      recovery: 'Use YYYY, YYYY-Hn, YYYY-Qn, YYYY-MM, or YYYY-MM-DD with start on or before end.',
+    },
+    {
+      reason: 'observation_workspace_busy',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The workspace is full or the window is being collected.',
+      recovery: 'Retry the same request after active windows finish.',
+    },
+    {
+      reason: 'invalid_tankan_dimension',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The dimension value is unknown or names multiple codes.',
+      recovery:
+        'Use boj_list_reference with topic tankan_codes and the named dimension to find a code.',
+    },
+  ],
+  async handler(input, ctx) {
+    const dim = {
+      item: selector('item', input.item ?? '601'),
+      industries: [...new Set(input.industries.map((v) => selector('industry', v)))],
+      sizes: [...new Set(input.sizes.map((v) => selector('size', v)))],
+      horizons: [...new Set(input.horizons.map((v) => selector('horizon', v)))],
+      seriesType: selector('series_type', input.series_type ?? 'G'),
+      aggregation: selector('aggregation', input.aggregation ?? 'F'),
+      frequency: selector('frequency', input.frequency ?? 'CQ'),
+      detailItem: selector('detail_item', input.detail_item ?? '000'),
+      includeDiscontinued: input.include_discontinued,
+    };
+    if (dim.frequency === 'CQ') dim.frequency = 'Q';
+    const result = await runBojObservations(
+      'boj_get_tankan',
+      dim,
+      input,
+      async (offset, limit, signal) => {
+        const roster = await getCatalog().selectTankan(dim, signal);
+        if (roster.status !== 'ready') return roster;
+        return {
+          rows: roster.rows.slice(offset, offset + limit),
+          total: roster.rows.length,
+          generation: roster.generation,
+          stale: roster.stale,
+          unavailable: roster.unavailable,
+          deferred_codes: roster.rows.slice(offset + limit).map((r) => `${r.db}'${r.code}`),
+        };
+      },
+      ctx,
+    );
+    if (!('series' in result)) return result;
+    return {
+      ...result,
+      series: result.series.map((r) => ({ ...r, dimensions: decodeTankan(r.code) })),
+    };
+  },
+  format: (result) => [{ type: 'text', text: JSON.stringify(result) }],
+});

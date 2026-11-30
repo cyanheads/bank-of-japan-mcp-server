@@ -1,0 +1,47 @@
+/** Native BOJ period conversion, including fiscal and exact daily boundaries. */
+import { expect, it } from 'vitest';
+import { dateWindow, parseFrequency, parsePeriod } from '@/services/boj-period.js';
+
+it.each([
+  ['ANNUAL', 2025, 'CY', '2025'],
+  [' ANNUAL(MAR) ', 2025, 'FY', '2025'],
+  ['SEMIANNUAL', 202502, 'CH', '2025-H2'],
+  ['SEMIANNUAL(SEP)', 202501, 'FH', '2025-H1'],
+  ['QUARTERLY', 202504, 'Q', '2025-Q4'],
+  ['MONTHLY', 202507, 'M', '2025-07'],
+  ['WEEKLY(THURSDAY)', 20240229, 'W4', '2024-02-29'],
+  ['DAILY', 20240229, 'D', '2024-02-29'],
+])('parses %s in its native calendar', (wire, date, frequency, expected) => {
+  const native = parseFrequency(wire);
+  expect(native).toBe(frequency);
+  expect(parsePeriod(date, native)).toBe(expected);
+});
+
+it('uses monthly daily request bounds while preserving exact day trimming', () => {
+  expect(dateWindow('D', '2024-02-29', '2024-03-02')).toEqual({
+    startDate: '202402',
+    endDate: '202403',
+    startPeriod: '2024-02-29',
+    endPeriod: '2024-03-02',
+  });
+});
+
+it('converts a calendar date in January to the preceding fiscal year and half', () => {
+  expect(dateWindow('FH', '2025-10-01', '2026-01-01')).toEqual({
+    startDate: '202502',
+    endDate: '202502',
+    startPeriod: '2025-H2',
+    endPeriod: '2025-H2',
+  });
+});
+
+it.each([
+  ['2025-02-29', '2025-03-01'],
+  ['2024-04-01', '2024-03-31'],
+  ['1849', '2024'],
+  ['2025-Q5', '2026'],
+])('rejects invalid or reversed bounds %s to %s', (first, last) => {
+  expect(() => dateWindow('D', first, last)).toThrow(
+    expect.objectContaining({ data: { reason: 'invalid_period' } }),
+  );
+});

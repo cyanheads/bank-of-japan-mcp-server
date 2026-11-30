@@ -1,0 +1,285 @@
+/**
+ * @fileoverview Browse BOJ databases, layer paths, frequencies, Tankan selectors and source references.
+ * @module mcp-server/tools/definitions/boj-list-reference
+ */
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
+import {
+  checkGeneration,
+  fingerprint,
+  nextPosition,
+  readPosition,
+} from '@/services/boj-pagination.js';
+import { POLICY_GUIDELINE, POLICY_SERIES } from '@/services/boj-policy-rates.js';
+import { getCatalog } from '@/services/boj-runtime.js';
+import { TANKAN_REFERENCE } from '@/services/boj-tankan-codebook.js';
+import {
+  attributionSchema,
+  catalogHint,
+  databaseCode,
+  FREQUENCY_CODES,
+  loadingFields,
+  optionalText,
+  pageNotice,
+  readAnnotations,
+  seriesSchema,
+  staleSchema,
+} from '../boj-schemas.js';
+
+const topics = [
+  'databases',
+  'layers',
+  'frequencies',
+  'tankan_codes',
+  'policy_rates',
+  'coverage_gaps',
+  'attribution',
+] as const;
+const dimensions = [
+  'aggregation',
+  'industry',
+  'item',
+  'series_type',
+  'frequency',
+  'horizon',
+  'size',
+  'detail_item',
+] as const;
+const names: Record<string, string> = {
+  CY: 'Calendar year',
+  FY: 'Fiscal year starting in April',
+  CH: 'Calendar half-year',
+  FH: 'Fiscal half-year starting in April or October',
+  Q: 'Calendar quarter',
+  M: 'Calendar month',
+  W: 'All weekly frequencies',
+  D: 'Calendar day',
+};
+const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const frequencies = FREQUENCY_CODES.map((code) => ({
+  code,
+  name: names[code] ?? `Weekly (${weekdays[Number(code.slice(1))]})`,
+  format:
+    code === 'CY' || code === 'FY'
+      ? 'YYYY'
+      : code === 'CH' || code === 'FH'
+        ? 'YYYY-Hn'
+        : code === 'Q'
+          ? 'YYYY-Qn'
+          : code === 'M'
+            ? 'YYYY-MM'
+            : 'YYYY-MM-DD',
+}));
+const coverage = [
+  {
+    name: 'Japanese Government Bond yields',
+    url: 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm',
+    description: 'The Ministry of Finance publishes JGB yields.',
+  },
+  {
+    name: 'Monetary Policy Meetings',
+    url: 'https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm',
+    description: POLICY_GUIDELINE,
+  },
+];
+const item = z
+  .object({
+    code: z.string().optional().describe('Database, series, frequency or dimension code.'),
+    name: z.string().describe('Published label or reference title.'),
+    db: z.string().optional().describe('Database containing a series.'),
+    frequency: z.string().optional().describe('Native observation frequency.'),
+    dimension: z.string().optional().describe('Tankan dimension.'),
+    group: z.string().optional().describe('Item group that defines a dimension value.'),
+    format: z.string().optional().describe('Native period format.'),
+    description: z.string().optional().describe('Coverage or source details.'),
+    url: z.string().optional().describe('Official source URL.'),
+    category: z.string().optional().describe('BOJ statistical category.'),
+    count: z.number().nullable().optional().describe('Series in a catalog, or null until loaded.'),
+    frequencies: z
+      .array(z.string().describe('Native frequency.'))
+      .optional()
+      .describe('Frequencies present in this catalog.'),
+    publication: z.string().nullable().optional().describe('BOJ catalog publication timestamp.'),
+    refreshedAt: z.string().nullable().optional().describe('Last successful local refresh.'),
+    status: z.string().optional().describe('Availability of database-level counts.'),
+    stale: staleSchema.element.nullable().optional().describe('Staleness of the database summary.'),
+  })
+  .describe('Reference entry for the selected topic.');
+
+export const bojListReference = tool('boj_list_reference', {
+  description:
+    'Browse BOJ databases and layer paths, Tankan dimension codes, period formats, policy-rate identifiers, coverage gaps or source attribution.',
+  annotations: readAnnotations,
+  input: z.object({
+    topic: z
+      .enum(topics)
+      .describe(
+        'Choose databases for database codes, layers for branch paths, frequencies for native period formats, tankan_codes for survey dimensions, policy_rates for rate series, coverage_gaps for related sources, or attribution for BOJ source credit.',
+      ),
+    db: optionalText('Database code, required for layers.'),
+    dimension: z
+      .enum(dimensions)
+      .optional()
+      .describe('Choose one dimension when browsing tankan_codes.'),
+    limit: z
+      .number()
+      .int()
+      .positive()
+      .default(25)
+      .describe('Reference entries per page, capped at 100.'),
+    cursor: optionalText('Next cursor for the same topic and filters.'),
+  }),
+  output: z.object({
+    ...loadingFields,
+    topic: z.enum(topics).describe('Selected reference topic.'),
+    entries: z.array(item).describe('Entries in this reference directory.'),
+    layers: z
+      .array(seriesSchema)
+      .optional()
+      .describe('Bilingual layer headers with the five BOJ positions.'),
+    total: z.number().nullable().describe('Entry count before pagination, or null while loading.'),
+    has_more: z.boolean().describe('Another reference page exists.'),
+    next_cursor: z.string().nullable().describe('Resume with the same filters.'),
+    stale: staleSchema.optional(),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether more entries follow this page. Absent while the catalog is loading or unavailable.',
+      ),
+    attribution: attributionSchema,
+  }),
+  enrichment: pageNotice,
+  errors: [
+    {
+      reason: 'invalid_database',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The database code is unknown.',
+      recovery: 'Choose a code from boj_list_reference with topic databases.',
+    },
+    {
+      reason: 'invalid_cursor',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The cursor differs from this request or source revision.',
+      recovery: 'Restart without the cursor and use the new continuation with the same inputs.',
+    },
+    {
+      reason: 'cursor_expired',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The catalog revision changed or the observation window expired.',
+      recovery: 'Repeat the original call without a cursor.',
+    },
+    {
+      reason: 'database_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The layers topic has no database filter.',
+      recovery: 'Choose a db code from topic databases and retry layers.',
+    },
+    {
+      reason: 'invalid_reference_filter',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A filter does not apply to the chosen topic.',
+      recovery: 'Use db only with layers and dimension only with tankan_codes.',
+    },
+  ],
+  async handler(input, ctx) {
+    const db = databaseCode(input.db),
+      limit = Math.min(input.limit, 100);
+    if (input.topic === 'layers' && !db)
+      throw ctx.fail('database_required', 'Supply db for the layers topic.');
+    if ((db && input.topic !== 'layers') || (input.dimension && input.topic !== 'tankan_codes'))
+      throw ctx.fail('invalid_reference_filter', 'The filter does not apply to this topic.');
+    const key = fingerprint(['reference', input.topic, db, input.dimension, limit]);
+    const pos = readPosition(input.cursor, key);
+    const base = {
+      topic: input.topic,
+      attribution: BOJ_ATTRIBUTION,
+    };
+    if (input.limit > limit)
+      ctx.enrich.notice(`Requested ${input.limit} entries; applied ${limit}.`);
+    if (input.topic === 'layers' && db) {
+      const result = await getCatalog().layers(db, { limit, offset: pos.offset }, ctx.signal);
+      if (result.status !== 'ready')
+        return {
+          ...base,
+          ...result,
+          entries: [],
+          total: null,
+          has_more: false,
+          next_cursor: null,
+          hint: catalogHint(result.status),
+        };
+      checkGeneration(pos.generation, result.generation);
+      const next = nextPosition(
+        key,
+        result.generation,
+        pos.offset + result.rows.length,
+        result.total,
+      );
+      return {
+        ...base,
+        status: result.status,
+        entries: [],
+        layers: result.rows,
+        total: result.total,
+        has_more: next !== null,
+        truncated: next !== null,
+        next_cursor: next,
+        stale: result.stale,
+      };
+    }
+    let entries: z.infer<typeof item>[],
+      generation = 'reference-v1';
+    switch (input.topic) {
+      case 'databases': {
+        entries = await getCatalog().databases(ctx.signal);
+        generation = fingerprint(
+          entries.map((e) => [e.code, e.publication, e.refreshedAt, e.count]),
+        );
+        break;
+      }
+      case 'frequencies':
+        entries = frequencies;
+        break;
+      case 'tankan_codes':
+        entries = TANKAN_REFERENCE.filter(
+          (e) => !input.dimension || e.dimension === input.dimension,
+        ).map(({ label, ...e }) => ({ ...e, name: label }));
+        break;
+      case 'policy_rates':
+        entries = POLICY_SERIES.map((e) => ({ ...e, description: POLICY_GUIDELINE }));
+        break;
+      case 'coverage_gaps':
+        entries = coverage;
+        break;
+      case 'attribution':
+        entries = [
+          {
+            name: 'Bank of Japan Time-Series Data Search',
+            description: BOJ_ATTRIBUTION,
+            url: 'https://www.stat-search.boj.or.jp/info/api_notice_en.pdf',
+          },
+        ];
+        break;
+      default:
+        throw ctx.fail('database_required', 'Supply db for the layers topic.');
+    }
+    checkGeneration(pos.generation, generation);
+    const rows = entries.slice(pos.offset, pos.offset + limit),
+      next = nextPosition(key, generation, pos.offset + rows.length, entries.length);
+    return {
+      ...base,
+      status: 'ready' as const,
+      entries: rows,
+      total: entries.length,
+      has_more: next !== null,
+      truncated: next !== null,
+      next_cursor: next,
+    };
+  },
+  format: (result) => [{ type: 'text', text: JSON.stringify(result) }],
+});

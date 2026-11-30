@@ -1,0 +1,102 @@
+/** Build BOJ requests and exact per-series trim bounds for a roster page. */
+import { serializationError } from '@cyanheads/mcp-ts-core/errors';
+import type { SeriesMetadata } from './boj-catalog-model.js';
+import {
+  type BranchFrequency,
+  dateWindow,
+  type NativeFrequency,
+  parsePeriod,
+} from './boj-period.js';
+
+export type LayerRequest = {
+  layer: readonly (number | '*')[];
+  frequency: BranchFrequency;
+};
+
+export type PlannedSeries = {
+  metadata: SeriesMetadata;
+  frequency: NativeFrequency;
+  first: string;
+  last: string;
+  recordedStart: string | null;
+  recordedEnd: string | null;
+};
+
+export type ObservationRequest = {
+  db: string;
+  rows: PlannedSeries[];
+  frequency: NativeFrequency;
+  branch?: LayerRequest;
+  startDate?: string;
+  endDate?: string;
+  trimStart?: string;
+  trimEnd?: string;
+  position?: number;
+  seen: Set<string>;
+  exact?: boolean;
+};
+
+function recordedPeriod(raw: string, frequency: NativeFrequency) {
+  if (!raw || /^0+$/.test(raw)) return null;
+  try {
+    return parsePeriod(raw, frequency);
+  } catch (cause) {
+    throw serializationError('The BOJ catalog contains an invalid recorded period.', { cause });
+  }
+}
+
+/** Preserve source order while grouping requests by database and exact native frequency. */
+export function planObservations(
+  roster: SeriesMetadata[],
+  start: string | undefined,
+  end: string | undefined,
+  branch?: LayerRequest,
+) {
+  const groups = new Map<string, ObservationRequest>();
+  const rows = roster.map((metadata): PlannedSeries => {
+    // Catalog normalization validates native frequency before publishing the generation.
+    const frequency = metadata.frequency as NativeFrequency;
+    const window = dateWindow(frequency, start, end);
+    const recordedStart = recordedPeriod(metadata.start, frequency);
+    const recordedEnd = recordedPeriod(metadata.end, frequency);
+    const first = [window.startPeriod ?? '', recordedStart ?? ''].sort().at(-1) ?? '';
+    const last = [window.endPeriod ?? '~', recordedEnd ?? '~'].sort()[0] ?? '~';
+    const row = { metadata, frequency, first, last, recordedStart, recordedEnd };
+    if (first > last && !branch) return row;
+    const key = branch ? metadata.db : `${metadata.db}/${frequency}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        db: metadata.db,
+        frequency,
+        rows: [],
+        ...(branch && { branch }),
+        ...(window.startDate && { startDate: window.startDate }),
+        ...(window.endDate && { endDate: window.endDate }),
+        seen: new Set(),
+      };
+      groups.set(key, group);
+    }
+    group.rows.push(row);
+    return row;
+  });
+
+  // A whole D series can exceed 60,000 slots only across more than 164 years.
+  const requests = [...groups.values()].flatMap((group) => {
+    if (group.frequency !== 'D') return group;
+    const first = Math.min(...group.rows.map(({ first }) => Number(first.slice(0, 4)) || 1850));
+    const last = Math.max(...group.rows.map(({ last }) => Number(last.slice(0, 4)) || 2050));
+    if (last - first < 164) return group;
+    const split = first + 100;
+    return [
+      {
+        ...group,
+        endDate: `${split - 1}12`,
+        trimEnd: `${split - 1}-12-31`,
+        seen: new Set<string>(),
+      },
+      { ...group, startDate: `${split}01`, trimStart: `${split}-01-01`, seen: new Set<string>() },
+    ];
+  });
+  return { rows, requests };
+}

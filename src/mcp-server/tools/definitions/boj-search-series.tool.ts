@@ -1,0 +1,164 @@
+/**
+ * @fileoverview Find BOJ series by code, bilingual metadata and database filters.
+ * @module mcp-server/tools/definitions/boj-search-series
+ */
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
+import {
+  checkGeneration,
+  fingerprint,
+  nextPosition,
+  readPosition,
+} from '@/services/boj-pagination.js';
+import { getCatalog } from '@/services/boj-runtime.js';
+import {
+  attributionSchema,
+  catalogHint,
+  databaseCode,
+  frequencyCode,
+  loadingFields,
+  optionalText,
+  pageNotice,
+  readAnnotations,
+  seriesSchema,
+  staleSchema,
+} from '../boj-schemas.js';
+
+export const bojSearchSeries = tool('boj_search_series', {
+  description:
+    'Find BOJ series by code or English and Japanese keywords. Select database CO to search Tankan. Use returned codes with boj_get_series_observations.',
+  annotations: readAnnotations,
+  input: z.object({
+    query: optionalText('Code or literal search words; all words must match.'),
+    db: optionalText('BOJ database code, such as FM08 for foreign exchange.'),
+    frequency: optionalText(
+      'Native frequency code, such as M, Q or D. W includes all weekly series.',
+    ),
+    active_only: z.boolean().default(true).describe('Exclude series marked discontinued.'),
+    limit: z.number().int().positive().default(25).describe('Series per page, capped at 100.'),
+    cursor: optionalText('Next cursor from the same search.'),
+  }),
+  output: z.object({
+    ...loadingFields,
+    series: z.array(seriesSchema).describe('Matching catalog series for this page.'),
+    total: z.number().nullable().describe('Matching results before paging, or null while loading.'),
+    has_more: z.boolean().describe('Another catalog page exists.'),
+    next_cursor: z.string().nullable().describe('Cursor for the next page.'),
+    excluded_co_matches: z
+      .number()
+      .nullable()
+      .describe('Matching Tankan series omitted from this search, when known.'),
+    excluded_co_status: z
+      .enum(['complete', 'pending', 'unavailable', 'not_applicable'])
+      .describe('Availability of the excluded Tankan count.'),
+    stale: staleSchema,
+    truncated: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether more series follow this page. Absent while the catalog is loading or unavailable.',
+      ),
+    attribution: attributionSchema,
+  }),
+  enrichment: pageNotice,
+  errors: [
+    {
+      reason: 'invalid_database',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The database code is unknown.',
+      recovery: 'Choose a code from boj_list_reference with topic databases.',
+    },
+    {
+      reason: 'invalid_cursor',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The cursor differs from this request or source revision.',
+      recovery: 'Restart without the cursor and use the new continuation with the same inputs.',
+    },
+    {
+      reason: 'cursor_expired',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The catalog revision changed or the observation window expired.',
+      recovery: 'Repeat the original call without a cursor.',
+    },
+    {
+      reason: 'invalid_frequency',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The frequency code is unknown.',
+      recovery: 'Choose a code from boj_list_reference with topic frequencies.',
+    },
+  ],
+  async handler(input, ctx) {
+    const db = databaseCode(input.db),
+      frequency = frequencyCode(input.frequency);
+    const limit = Math.min(100, input.limit);
+    const selection = fingerprint([
+      'search',
+      input.query ?? '',
+      db,
+      frequency,
+      input.active_only,
+      limit,
+    ]);
+    const position = readPosition(input.cursor, selection);
+    const result = await getCatalog().search(
+      {
+        ...(input.query && { query: input.query }),
+        ...(db && { db }),
+        ...(frequency && { frequency }),
+        activeOnly: input.active_only,
+        limit,
+        offset: position.offset,
+      },
+      ctx.signal,
+    );
+    const base = { attribution: BOJ_ATTRIBUTION };
+    if (input.limit > limit)
+      ctx.enrich.notice(`Requested ${input.limit} series; applied ${limit}.`);
+    if (result.status !== 'ready')
+      return {
+        ...base,
+        ...result,
+        series: [],
+        total: null,
+        has_more: false,
+        next_cursor: null,
+        excluded_co_matches: null,
+        excluded_co_status: 'pending' as const,
+        stale: [],
+        hint: catalogHint(result.status),
+      };
+    checkGeneration(position.generation, result.generation);
+    const cursor = nextPosition(
+      selection,
+      result.generation,
+      position.offset + result.rows.length,
+      result.total,
+    );
+    const hints: string[] = [];
+    if (!result.total)
+      hints.push(
+        'Try fewer search words, omit the frequency or browse boj_list_reference with topic layers.',
+      );
+    if (!db && (result.excludedCoMatches || result.excludedCoStatus === 'pending'))
+      hints.push('Use db CO to include Tankan series or use boj_get_tankan.');
+    return {
+      ...base,
+      status: result.status,
+      series: result.rows,
+      total: result.total,
+      has_more: cursor !== null,
+      truncated: cursor !== null,
+      next_cursor: cursor,
+      excluded_co_matches: result.excludedCoMatches,
+      excluded_co_status: result.excludedCoStatus,
+      stale: result.stale,
+      ...(hints.length && { hint: hints.join(' ') }),
+    };
+  },
+  format: (result) => [{ type: 'text', text: JSON.stringify(result) }],
+});

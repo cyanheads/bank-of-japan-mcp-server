@@ -180,6 +180,7 @@ ENV MCP_HTTP_HOST="0.0.0.0"
 ENV MCP_TRANSPORT_TYPE="http"
 ENV MCP_SESSION_MODE="stateless"
 ENV MCP_LOG_LEVEL="info"
+ENV BOJ_CATALOG_DIR="/usr/src/app/.mirror"
 ENV LOGS_DIR="/var/log/bank-of-japan-mcp-server"
 
 # Expose the port the server listens on

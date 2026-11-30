@@ -1,0 +1,822 @@
+/** Observation and Tankan workflows over BOJ wire fixtures, the real catalog and the real spool. */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createCanvasService, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
+import { parseConfig, resetConfig } from '@cyanheads/mcp-ts-core/config';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { bojDataframeDescribe } from '@/mcp-server/tools/definitions/boj-dataframe-describe.tool.js';
+import { bojDataframeQuery } from '@/mcp-server/tools/definitions/boj-dataframe-query.tool.js';
+import { bojGetSeriesObservations } from '@/mcp-server/tools/definitions/boj-get-series-observations.tool.js';
+import { bojGetTankan } from '@/mcp-server/tools/definitions/boj-get-tankan.tool.js';
+import { setBojCanvas } from '@/services/boj-canvas.js';
+import { closeObservationSpools } from '@/services/boj-observations.js';
+import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
+import {
+  dataResponse,
+  dataRow,
+  expectToolError,
+  metadataResponse,
+  metadataRow,
+  resultPayload,
+} from '../helpers/boj-fixtures.js';
+
+type Metadata = ReturnType<typeof metadataRow>;
+type ObservationCall = Parameters<typeof runToolContract<typeof bojGetSeriesObservations>>[1];
+type TankanCall = Parameters<typeof runToolContract<typeof bojGetTankan>>[1];
+
+const tenant = { tenantId: 'observations-fixture' };
+const contract = { context: tenant };
+let directory: string;
+let clock = 0;
+let day = 0;
+let canvas: DataCanvas | undefined;
+let catalogs: Map<string, Metadata[]>;
+let respond: (url: URL) => Response;
+let requests: URL[];
+
+beforeEach(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'boj-observations-test-'));
+  vi.stubEnv('BOJ_CATALOG_DIR', directory);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.UTC(2026, 10, 30 + day++));
+  clock += 3_600_000;
+  vi.spyOn(performance, 'now').mockImplementation(() => clock);
+  catalogs = new Map();
+  requests = [];
+  respond = (url) => {
+    throw new Error(`Unexpected data request: ${url.pathname}`);
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((url: URL) => {
+      clock += 2_000;
+      if (url.pathname.endsWith('/getMetadata')) {
+        const db = url.searchParams.get('db') ?? '';
+        return metadataResponse(db, catalogs.get(db) ?? []);
+      }
+      requests.push(url);
+      return respond(url);
+    }),
+  );
+});
+
+afterEach(async () => {
+  setBojCanvas(undefined);
+  try {
+    await Promise.all([
+      closeCatalog(),
+      closeObservationSpools(),
+      canvas?.shutdown(createMockContext(tenant)),
+    ]);
+  } finally {
+    canvas = undefined;
+    resetConfig();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function observe(input: ObservationCall) {
+  return resultPayload(
+    await runToolContract(bojGetSeriesObservations, input, contract),
+    bojGetSeriesObservations.output.parse,
+  );
+}
+
+async function tankan(input: TankanCall) {
+  return resultPayload(
+    await runToolContract(bojGetTankan, input, contract),
+    bojGetTankan.output.parse,
+  );
+}
+
+it('trims daily windows after month-wide fetches and traverses dated nulls and zero', async () => {
+  catalogs.set('FM08', [
+    metadataRow('DAILY', {
+      FREQUENCY: 'DAILY',
+      START_OF_THE_TIME_SERIES: 20261101,
+      END_OF_THE_TIME_SERIES: 20261130,
+    }),
+  ]);
+  respond = (url) => {
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      startDate: '202611',
+      endDate: '202611',
+      code: 'DAILY',
+    });
+    return dataResponse(url, [
+      dataRow(
+        'DAILY',
+        'DAILY',
+        [20261109, 20261110, 20261111, 20261112, 20261113],
+        [4, 0, null, 8, 9],
+      ),
+    ]);
+  };
+  const input = {
+    codes: ["FM08'DAILY"],
+    start_date: '2026-11-10',
+    end_date: '2026-11-12',
+    limit: 1,
+    include_nulls: true,
+  };
+  const first = await observe(input);
+  expect(first).toMatchObject({
+    export_dates: ['2026-11-30T09:00:00+09:00'],
+    window_count: 3,
+    null_count: 1,
+    returned_count: 1,
+    truncated: true,
+    series: [{ code: 'DAILY', frequency: 'D', observations: [{ date: '2026-11-12', value: 8 }] }],
+  });
+  expect(first).not.toHaveProperty('staged');
+  const cursor = first.next_cursor ?? '';
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { ...input, cursor, include_nulls: false },
+      contract,
+    ),
+    'cursor_mismatch',
+    'without a cursor',
+  );
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { ...input, cursor },
+      { context: { tenantId: 'other-fixture' } },
+    ),
+    'cursor_mismatch',
+  );
+  const middle = await observe({ ...input, cursor });
+  expect(middle.series?.[0]?.observations).toEqual([{ date: '2026-11-11', value: null }]);
+  const last = await observe({ ...input, cursor: middle.next_cursor ?? '' });
+  expect(last).toMatchObject({
+    next_cursor: null,
+    truncated: false,
+    series: [{ observations: [{ date: '2026-11-10', value: 0 }] }],
+  });
+  const [owner, payload, signature] = cursor.split('.');
+  const edited = JSON.parse(Buffer.from(payload ?? '', 'base64url').toString('utf8'));
+  edited[3] = 1000;
+  const pastEnd = `${owner}.${Buffer.from(JSON.stringify(edited)).toString('base64url')}.${signature}`;
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, { ...input, cursor: pastEnd }, contract),
+    'cursor_mismatch',
+    'without a cursor',
+  );
+  expect(requests).toHaveLength(1);
+  expect(await observe({ ...input, include_nulls: false, limit: 3 })).toMatchObject({
+    null_count: 1,
+    returned_count: 2,
+    series: [
+      {
+        observations: [
+          { date: '2026-11-10', value: 0 },
+          { date: '2026-11-12', value: 8 },
+        ],
+      },
+    ],
+  });
+  vi.setSystemTime(Date.now() + 31 * 60_000);
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, { ...input, cursor }, contract),
+    'cursor_expired',
+    'without a cursor',
+  );
+  expect(await observe({ ...input, start_date: '2025', end_date: '2025' })).toMatchObject({
+    status: 'ready',
+    window_count: 0,
+    returned_count: 0,
+    not_found: [],
+    series: [{ code: 'DAILY', observations: [] }],
+  });
+  expect(requests).toHaveLength(1);
+});
+
+it('distinguishes an explicit no-data placeholder from an in-range all-null window', async () => {
+  catalogs.set('FM08', [metadataRow('NONE'), metadataRow('GAPS')]);
+  respond = (url) =>
+    dataResponse(
+      url,
+      [
+        dataRow('NONE', 'MONTHLY', [null], [null]),
+        dataRow('GAPS', 'MONTHLY', [202601, 202602], [null, null]),
+      ],
+      { MESSAGEID: 'M181030I' },
+    );
+  const selected = { codes: ["FM08'NONE", "FM08'GAPS"], series_limit: 2 };
+  expect(await observe(selected)).toMatchObject({
+    window_count: 2,
+    null_count: 2,
+    returned_count: 0,
+    series_total: 2,
+    not_found: [],
+    next_cursor: null,
+    truncated: false,
+    series: [
+      { code: 'NONE', window_count: 0, observations: [] },
+      { code: 'GAPS', window_count: 2, observations: [] },
+    ],
+  });
+  expect(await observe({ ...selected, include_nulls: true })).toMatchObject({
+    window_count: 2,
+    null_count: 2,
+    returned_count: 2,
+    series: [
+      { code: 'NONE', observations: [] },
+      {
+        code: 'GAPS',
+        observations: [
+          { date: '2026-01', value: null },
+          { date: '2026-02', value: null },
+        ],
+      },
+    ],
+  });
+});
+
+it('returns resolved database groups and confirmed misses while deferring over-cap codes', async () => {
+  catalogs.set('FM08', [metadataRow('ONE')]);
+  catalogs.set('MD09', [metadataRow('TWO')]);
+  respond = (url) =>
+    dataResponse(url, [dataRow(url.searchParams.get('code') ?? '', 'MONTHLY', [202601], [3])]);
+  const codes = [
+    "MD09'TWO",
+    "FM08'MISSING",
+    "FM08'ONE",
+    ...Array.from({ length: 249 }, (_, index) => `FM08'GAP-${index}`),
+  ];
+  const input = { codes, series_limit: 1, limit: 1001 };
+  const first = await observe(input);
+  expect(first).toMatchObject({
+    status: 'ready',
+    series_total: 2,
+    deferred_count: 1,
+    series: [{ db: 'MD09', code: 'TWO' }],
+    not_found: expect.arrayContaining(["FM08'MISSING", "FM08'GAP-246"]),
+    applied_limit: 1000,
+    requested_limit: 1001,
+    deferred_codes: ["FM08'ONE"],
+    unprocessed_codes: ["FM08'GAP-247", "FM08'GAP-248"],
+  });
+  expect(first.not_found).toHaveLength(248);
+  const second = await observe({ ...input, cursor: first.next_selection_cursor ?? '' });
+  expect(second).toMatchObject({
+    deferred_count: 0,
+    next_selection_cursor: null,
+    series: [{ db: 'FM08', code: 'ONE' }],
+  });
+  expect(
+    (await observe({ ...input, series_limit: 251 })).series?.map(({ db, code }) => [db, code]),
+  ).toEqual([
+    ['MD09', 'TWO'],
+    ['FM08', 'ONE'],
+  ]);
+});
+
+it('splits a roster into safe layer requests and resumes at the exact BOJ row position', async () => {
+  catalogs.set('FM08', [
+    metadataRow('', { LAYER2: 0 }),
+    metadataRow('A'),
+    metadataRow('', { LAYER3: 0 }),
+    metadataRow('B'),
+    metadataRow('C', { LAYER2: 3 }),
+    metadataRow('D', { LAYER2: 3 }),
+  ]);
+  respond = (url) => {
+    expect(url.pathname.endsWith('/getDataLayer')).toBe(true);
+    const layer = url.searchParams.get('layer');
+    const position = url.searchParams.get('startPosition');
+    if (layer === '1,2' && position === null) {
+      clock += 8_000;
+      return dataResponse(url, [dataRow('A', 'MONTHLY', [202601], [1])], { NEXTPOSITION: '4' });
+    }
+    if (layer === '1,2') {
+      expect(position).toBe('4');
+      return dataResponse(url, [dataRow('B', 'MONTHLY', [202601], [2])]);
+    }
+    expect(layer).toBe('1,3');
+    return dataResponse(url, [
+      dataRow('C', 'MONTHLY', [202601], [3]),
+      dataRow('D', 'MONTHLY', [202601], [4]),
+    ]);
+  };
+  const input = { branch: { db: 'FM08', layer: '1', frequency: 'M' }, series_limit: 2 };
+  const pending = await observe(input);
+  expect(pending).toMatchObject({ status: 'collecting', pages_collected: 1, series_collected: 1 });
+  expect(pending).not.toHaveProperty('window_count');
+  expect(pending).not.toHaveProperty('staged');
+  const first = await observe({ ...input, cursor: pending.cursor ?? '' });
+  expect(first).toMatchObject({
+    series: [{ code: 'A' }, { code: 'B' }],
+    window_count: 2,
+    deferred_count: 2,
+    next_source_position: 5,
+  });
+  const second = await observe({ ...input, cursor: first.next_selection_cursor ?? '' });
+  expect(second).toMatchObject({
+    series: [{ code: 'C' }, { code: 'D' }],
+    next_selection_cursor: null,
+  });
+  expect(
+    requests.map((url) => [url.searchParams.get('layer'), url.searchParams.get('startPosition')]),
+  ).toEqual([
+    ['1,2', null],
+    ['1,2', '4'],
+    ['1,3', null],
+  ]);
+  expect(await observe({ branch: { db: 'FM08', layer: [1], frequency: 'D' } })).toMatchObject({
+    series: [],
+    window_count: 0,
+    available_frequencies: ['M'],
+  });
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { branch: { db: 'FM08', layer: [5], frequency: 'D' } },
+      contract,
+    ),
+    'unknown_branch',
+    'boj_list_reference',
+  );
+});
+
+it('returns qualified choices for a bare code shared by two catalogs', async () => {
+  catalogs.set('FM08', [metadataRow('AMBIGUOUS')]);
+  catalogs.set('MD09', [metadataRow('AMBIGUOUS')]);
+  await getCatalog().refresh(new AbortController().signal);
+  const result = await runToolContract(
+    bojGetSeriesObservations,
+    { codes: ['AMBIGUOUS'] },
+    contract,
+  );
+  expectToolError(result, 'ambiguous_code', 'qualified identifier');
+  expect(result.structuredContent).toMatchObject({
+    error: { data: { ambiguous: expect.any(Array) } },
+  });
+  expect(JSON.stringify(result.structuredContent)).toContain("FM08'AMBIGUOUS");
+  expect(JSON.stringify(result.structuredContent)).toContain("MD09'AMBIGUOUS");
+  expect(JSON.stringify(result.content)).toContain("FM08'AMBIGUOUS");
+  expect(JSON.stringify(result.content)).toContain("MD09'AMBIGUOUS");
+  expect(requests).toHaveLength(0);
+});
+
+it.each(['DATE', 'LAST_UPDATE'])('rejects a wire response that omits %s', async (field) => {
+  catalogs.set('FM08', [metadataRow('OMITTED')]);
+  respond = (url) => {
+    const row = dataRow('OMITTED', 'MONTHLY', [202601], [7]);
+    return field === 'DATE'
+      ? dataResponse(url, [row], { DATE: undefined })
+      : dataResponse(url, [], { RESULTSET: [{ ...row, LAST_UPDATE: undefined }] });
+  };
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, { codes: ["FM08'OMITTED"] }, contract),
+    'invalid_upstream_response',
+  );
+});
+
+it('invalidates a resumed window when the incoming series revision differs', async () => {
+  catalogs.set('FM08', [metadataRow('REV1'), metadataRow('REV2')]);
+  respond = (url) => {
+    if (!url.searchParams.has('startPosition')) {
+      clock += 8_000;
+      return dataResponse(url, [dataRow('REV1', 'MONTHLY', [202601], [1])], { NEXTPOSITION: 2 });
+    }
+    return dataResponse(url, [], {
+      RESULTSET: [{ ...dataRow('REV2', 'MONTHLY', [202601], [2]), LAST_UPDATE: 20261129 }],
+    });
+  };
+  const input = { codes: ["FM08'REV1", "FM08'REV2"], series_limit: 2 };
+  const first = await observe(input);
+  expect(first.status).toBe('collecting');
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { ...input, cursor: first.cursor ?? '' },
+      contract,
+    ),
+    'cursor_expired',
+    'without a cursor',
+  );
+});
+
+it('rejects invalid selectors and impossible dates before touching upstream', async () => {
+  const cases: [ObservationCall, number][] = [
+    [{}, -32602],
+    [{ codes: ["FM08'ONE"], branch: { db: 'FM08', layer: [1], frequency: 'M' } }, -32602],
+    [{ codes: ["FM08'ONE"], start_date: '2026-02-29' }, -32007],
+    [{ codes: ["FM08'ONE"], limit: 0 }, -32602],
+  ];
+  for (const [input, code] of cases) {
+    const result = await runToolContract(bojGetSeriesObservations, input, contract);
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code } },
+      content: [{ type: 'text', text: expect.any(String) }],
+    });
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('resumes between native date partitions and crosses their boundary during inline retrieval', async () => {
+  catalogs.set('FM08', [
+    metadataRow('CENTURIES', {
+      FREQUENCY: 'DAILY',
+      START_OF_THE_TIME_SERIES: 18500101,
+      END_OF_THE_TIME_SERIES: 20261231,
+    }),
+  ]);
+  respond = (url) => {
+    if (url.searchParams.get('endDate') === '194912') {
+      clock += 8_000;
+      return dataResponse(url, [dataRow('CENTURIES', 'DAILY', [19491230, 19491231], [11, 12])]);
+    }
+    expect(url.searchParams.get('startDate')).toBe('195001');
+    return dataResponse(url, [dataRow('CENTURIES', 'DAILY', [19500101, 19500102], [13, 14])]);
+  };
+  const input = { codes: ["FM08'CENTURIES"], start_date: '1850', end_date: '2026', limit: 3 };
+  const partial = await observe(input);
+  expect(partial).toMatchObject({ status: 'collecting', pages_collected: 1, series_collected: 0 });
+  const complete = await observe({ ...input, cursor: partial.cursor ?? '' });
+  expect(complete).toMatchObject({
+    status: 'ready',
+    window_count: 4,
+    returned_count: 3,
+    series: [
+      {
+        observations: [
+          { date: '1949-12-31', value: 12 },
+          { date: '1950-01-01', value: 13 },
+          { date: '1950-01-02', value: 14 },
+        ],
+      },
+    ],
+  });
+  const last = await observe({ ...input, cursor: complete.next_cursor ?? '' });
+  expect(last).toMatchObject({
+    next_cursor: null,
+    series: [{ observations: [{ date: '1949-12-30', value: 11 }] }],
+  });
+  expect(
+    requests.map((url) => [url.searchParams.get('startDate'), url.searchParams.get('endDate')]),
+  ).toEqual([
+    ['185001', '194912'],
+    ['195001', '202612'],
+  ]);
+});
+
+it('resolves all four Tankan headlines and distinguishes levels from reporting-company counts', async () => {
+  const headlines = [
+    'TK99F1000601GCQ01000',
+    'TK99F1000601GCQ11000',
+    'TK99F2000601GCQ01000',
+    'TK99F2000601GCQ11000',
+  ];
+  const quarterly = {
+    FREQUENCY: 'QUARTERLY',
+    START_OF_THE_TIME_SERIES: 202601,
+    END_OF_THE_TIME_SERIES: 202604,
+  };
+  catalogs.set('CO', [
+    ...headlines.map((code) => metadataRow(code, quarterly)),
+    metadataRow('TK99F1000308BCQ01000', quarterly),
+    metadataRow('TK99F1000308AFY01000', {
+      FREQUENCY: 'ANNUAL(MAR)',
+      START_OF_THE_TIME_SERIES: 2024,
+      END_OF_THE_TIME_SERIES: 2026,
+    }),
+  ]);
+  respond = (url) =>
+    dataResponse(
+      url,
+      headlines.flatMap((code, index) =>
+        url.searchParams.get('code')?.split(',').includes(code)
+          ? [dataRow(code, 'QUARTERLY', [202601, 202602], [index, index + 10])]
+          : [],
+      ),
+    );
+  const first = await tankan({});
+  expect(first).toMatchObject({
+    series_total: 4,
+    window_count: 8,
+    unavailable: [],
+    applied_series_limit: 4,
+  });
+  expect(
+    first.series?.map(({ code, dimensions, observations }) => [
+      code,
+      dimensions.industry.code,
+      dimensions.horizon.label,
+      observations.at(-1),
+    ]),
+  ).toEqual([
+    [headlines[0], '1000', 'Actual result', { date: '2026-Q2', value: 10 }],
+    [headlines[1], '1000', 'Forecast', { date: '2026-Q2', value: 11 }],
+    [headlines[2], '2000', 'Actual result', { date: '2026-Q2', value: 12 }],
+    [headlines[3], '2000', 'Forecast', { date: '2026-Q2', value: 13 }],
+  ]);
+  expect(first.series?.[0]?.dimensions).toMatchObject({
+    item: { code: '601', label: 'Business Conditions' },
+    frequency: { code: 'CQ', label: 'Quarterly' },
+    series_type: { code: 'G', label: 'Diffusion Index' },
+    detail_item: { code: '000', label: 'Ordinary figures' },
+  });
+  expect(
+    await tankan({
+      item: 'Current Profits',
+      industries: ['manufacturers'],
+      horizons: ['actual'],
+      series_type: 'level',
+      frequency: 'quarterly',
+    }),
+  ).toMatchObject({
+    series: [],
+    window_count: 0,
+    unavailable: [{ industry: '1000', size: '1', horizon: '0', availableFrequencies: ['FY'] }],
+  });
+  expect(requests).toHaveLength(1);
+  expectToolError(
+    await runToolContract(bojGetTankan, { item: 'NO SUCH ITEM' }, contract),
+    'invalid_tankan_dimension',
+    'boj_list_reference',
+  );
+  expect(await tankan({ series_limit: 1 })).toMatchObject({
+    series: [{ code: 'TK99F1000601GCQ01000' }],
+    deferred_codes: [
+      "CO'TK99F1000601GCQ11000",
+      "CO'TK99F2000601GCQ01000",
+      "CO'TK99F2000601GCQ11000",
+    ],
+  });
+});
+
+function maximumWindow() {
+  const codes = Array.from(
+    { length: 250 },
+    (_, index) => `LARGE-${String(index).padStart(3, '0')}`,
+  );
+  const dates = Array.from({ length: 1_000 }, (_, index) =>
+    new Date(Date.UTC(2023, 0, 1 + index)).toISOString().slice(0, 10),
+  );
+  catalogs.set(
+    'FM08',
+    codes.map((code) =>
+      metadataRow(code, {
+        FREQUENCY: 'DAILY',
+        NAME_OF_TIME_SERIES: 'Synthetic exchange rate',
+        START_OF_THE_TIME_SERIES: 20230101,
+        END_OF_THE_TIME_SERIES: 20250926,
+      }),
+    ),
+  );
+  const wireDates = dates.map((date) => Number(date.replaceAll('-', '')));
+  respond = (url) => {
+    expect(url.searchParams.get('code')).toBe(codes.join(','));
+    const offset = Number(url.searchParams.get('startPosition') ?? '1') - 1;
+    const series = codes.slice(offset, offset + 50).map((code, index) =>
+      dataRow(
+        code,
+        'DAILY',
+        wireDates,
+        dates.map((_, period) => (period === 1 ? null : (offset + index) * 1_000 + period)),
+      ),
+    );
+    return dataResponse(url, series, { NEXTPOSITION: offset === 200 ? null : offset + 51 });
+  };
+  return { codes, dates };
+}
+
+async function finishCollection(input: ObservationCall) {
+  let result = await observe(input);
+  for (let call = 0; call < 5 && result.status === 'collecting'; call++) {
+    expect(result.cursor).toEqual(expect.any(String));
+    result = await observe({ ...input, cursor: result.cursor ?? '' });
+  }
+  expect(result.status).toBe('ready');
+  return result;
+}
+
+function enableCanvas() {
+  resetConfig();
+  canvas = createCanvasService(
+    parseConfig({
+      CANVAS_PROVIDER_TYPE: 'duckdb',
+      CANVAS_TEMP_PATH: directory,
+      CANVAS_EXPORT_PATH: directory,
+    }),
+  );
+  if (!canvas) throw new Error('Test requires a native DuckDB canvas.');
+  setBojCanvas(canvas);
+}
+
+it('uses the export revision for both inline and staged provenance when the catalog revision is blank', async () => {
+  catalogs.set('FM08', [metadataRow('STALE-REVISION', { LAST_UPDATE: '' })]);
+  respond = (url) =>
+    dataResponse(url, [dataRow('STALE-REVISION', 'MONTHLY', [202601, 202602], [3, 4])]);
+  const input = { codes: ["FM08'STALE-REVISION"], limit: 1 };
+  const inline = await observe(input);
+  expect.soft(inline.series).toMatchObject([{ lastUpdate: '20261130' }]);
+  enableCanvas();
+  const staged = await observe(input);
+  expect.soft(staged.series).toMatchObject([{ lastUpdate: '20261130' }]);
+  if (!staged.staged) throw new Error('Expected a staged table.');
+  const { canvas_id, table_name } = staged.staged;
+  const description = resultPayload(
+    await runToolContract(bojDataframeDescribe, { canvas_id, table_name }, contract),
+    bojDataframeDescribe.output.parse,
+  );
+  expect(description.tables[0]?.series).toMatchObject([{ last_update: '20261130' }]);
+});
+
+it('stages subsequent roster pages as independent tables in the returned canvas', async () => {
+  enableCanvas();
+  catalogs.set('FM08', [metadataRow('FIRST'), metadataRow('SECOND')]);
+  respond = (url) =>
+    dataResponse(url, [
+      dataRow(url.searchParams.get('code') ?? '', 'MONTHLY', [202601, 202602], [null, 3]),
+    ]);
+  const input = { codes: ["FM08'FIRST", "FM08'SECOND"], limit: 1, include_nulls: true };
+  const first = await observe(input);
+  if (!first.staged || !first.next_selection_cursor)
+    throw new Error('Expected a staged roster page with a continuation.');
+  const { canvas_id } = first.staged;
+  const second = await observe({ ...input, canvas_id, cursor: first.next_selection_cursor });
+  expect(second).toMatchObject({
+    series: [{ code: 'SECOND' }],
+    next_cursor: null,
+    next_selection_cursor: null,
+    staged: { canvas_id, series_count: 1, row_count: 2 },
+  });
+  const description = resultPayload(
+    await runToolContract(bojDataframeDescribe, { canvas_id }, contract),
+    bojDataframeDescribe.output.parse,
+  );
+  expect(description.tables.map((table) => table.series[0]?.code).sort()).toEqual([
+    'FIRST',
+    'SECOND',
+  ]);
+  expect(second.staged?.table_name).not.toBe(first.staged.table_name);
+});
+
+it('stages all 250,000 unique rows and preserves their values and provenance across five exports', async () => {
+  const { codes } = maximumWindow();
+  enableCanvas();
+  const result = await finishCollection({
+    codes: codes.map((code) => `FM08'${code}`),
+    series_limit: 251,
+    limit: 3,
+  });
+  expect(result).toMatchObject({
+    applied_series_limit: 250,
+    requested_series_limit: 251,
+    window_count: 250_000,
+    null_count: 250,
+    returned_count: 750,
+    series_total: 250,
+    next_cursor: null,
+    staged: { row_count: 250_000, series_count: 250 },
+  });
+  expect(result.series?.map(({ code, returned_count }) => [code, returned_count])).toEqual(
+    codes.map((code) => [code, 3]),
+  );
+  expect(requests.map((url) => url.searchParams.get('startPosition'))).toEqual([
+    null,
+    '51',
+    '101',
+    '151',
+    '201',
+  ]);
+  if (!result.staged) throw new Error('Expected a complete staged table.');
+  const { canvas_id, table_name } = result.staged;
+  const manifest = resultPayload(
+    await runToolContract(bojDataframeDescribe, { canvas_id, table_name, limit: 1 }, contract),
+    bojDataframeDescribe.output.parse,
+  );
+  expect(manifest.tables[0]?.series).toEqual([
+    {
+      db: 'FM08',
+      code: 'LARGE-000',
+      name: 'Synthetic exchange rate',
+      unit: 'Yen',
+      frequency: 'D',
+      recorded_start: '2023-01-01',
+      recorded_end: '2025-09-26',
+      staged_start: '2023-01-01',
+      staged_end: '2025-09-26',
+      last_update: '20261130',
+      row_count: 1000,
+      null_count: 1,
+    },
+  ]);
+  const sql = `WITH normalized AS (
+    SELECT *, date_diff('day', DATE '2023-01-01', CAST(period AS DATE)) AS day_index,
+      CAST(substr(code, 7) AS INTEGER) AS series_index
+    FROM ${table_name}
+  )
+  SELECT COUNT(*) AS total, COUNT(DISTINCT (db, code, period)) AS unique_keys,
+    COUNT(DISTINCT code) AS series_count,
+    COUNT(*) FILTER (WHERE value IS NULL) AS null_count,
+    COUNT(*) FILTER (WHERE
+      db <> 'FM08' OR name <> 'Synthetic exchange rate' OR unit <> 'Yen' OR frequency <> 'D'
+      OR day_index NOT BETWEEN 0 AND 999 OR series_index NOT BETWEEN 0 AND 249
+      OR value IS DISTINCT FROM CASE WHEN day_index = 1 THEN NULL ELSE series_index * 1000 + day_index END
+    ) AS mismatches
+  FROM normalized`;
+  const verification = resultPayload(
+    await runToolContract(bojDataframeQuery, { canvas_id, sql }, contract),
+    bojDataframeQuery.output.parse,
+  );
+  expect(verification.rows).toEqual([
+    {
+      total: '250000',
+      unique_keys: '250000',
+      series_count: '250',
+      null_count: '250',
+      mismatches: '0',
+    },
+  ]);
+});
+
+it('returns all 250,000 observations inline at both caller limits', async () => {
+  const { codes, dates } = maximumWindow();
+  const result = await finishCollection({
+    codes: codes.map((code) => `FM08'${code}`),
+    series_limit: 250,
+    limit: 1_000,
+    include_nulls: true,
+  });
+  expect(result).toMatchObject({
+    applied_limit: 1_000,
+    applied_series_limit: 250,
+    window_count: 250_000,
+    returned_count: 250_000,
+    null_count: 250,
+    truncated: false,
+    next_cursor: null,
+  });
+  expect(result).not.toHaveProperty('staged');
+  expect(result.series?.map(({ code }) => code)).toEqual(codes);
+  for (const [index, series] of (result.series ?? []).entries()) {
+    expect(series.observations).toEqual(
+      dates.map((date, period) => ({
+        date,
+        value: period === 1 ? null : index * 1_000 + period,
+      })),
+    );
+  }
+  expect(requests.map((url) => url.searchParams.get('startPosition'))).toEqual([
+    null,
+    '51',
+    '101',
+    '151',
+    '201',
+  ]);
+});
+
+it('retrieves the same full 250-by-1000 window inline without canvas across four slices', async () => {
+  const { codes, dates } = maximumWindow();
+  const input = {
+    codes: codes.map((code) => `FM08'${code}`),
+    series_limit: 250,
+    limit: 250,
+    include_nulls: true,
+  };
+  let result = await finishCollection(input);
+  for (const offset of [750, 500, 250, 0]) {
+    expect(result).toMatchObject({
+      window_count: 250_000,
+      returned_count: 62_500,
+      null_count: 250,
+      truncated: offset > 0,
+    });
+    expect(result).not.toHaveProperty('staged');
+    expect(result.series?.map(({ code }) => code)).toEqual(codes);
+    for (const [index, series] of (result.series ?? []).entries()) {
+      expect(series.observations).toEqual(
+        dates.slice(offset, offset + 250).map((date, item) => ({
+          date,
+          value: offset + item === 1 ? null : index * 1_000 + offset + item,
+        })),
+      );
+    }
+    if (offset === 0) {
+      expect(result.next_cursor).toBeNull();
+    } else {
+      expect(result.next_cursor).toEqual(expect.any(String));
+      result = await observe({ ...input, cursor: result.next_cursor ?? '' });
+    }
+  }
+  expect(requests.map((url) => url.searchParams.get('startPosition'))).toEqual([
+    null,
+    '51',
+    '101',
+    '151',
+    '201',
+  ]);
+});
