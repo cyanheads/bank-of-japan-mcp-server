@@ -1,13 +1,14 @@
 /** Retrieve published BOJ observation windows by code or by catalog branch. */
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { normalizeQualifiedCode } from '@/services/boj-catalog.js';
 import { generationChanged, type SeriesMetadata } from '@/services/boj-catalog-model.js';
 import { BOJ_DATABASES } from '@/services/boj-databases.js';
 import { runBojObservations } from '@/services/boj-observations.js';
 import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
 import { observationFields, observationOutput } from '../boj-observation-schemas.js';
-import { FREQUENCY_CODES } from '../boj-schemas.js';
+import { FREQUENCY_CODES, frequencyAlias } from '../boj-schemas.js';
 
 const codesSchema = z
   .array(z.string().trim().min(1).describe("Bare series code or qualified DB'CODE identifier."))
@@ -40,11 +41,10 @@ const branchSchema = z
       .describe('Database code from boj_list_reference.'),
     layer: layerSchema,
     frequency: z
-      .preprocess(
-        (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
-        z.enum(FREQUENCY_CODES),
-      )
-      .describe('Native frequency code, or W for all weekly variants.'),
+      .preprocess(frequencyAlias, z.enum(FREQUENCY_CODES))
+      .describe(
+        'Native frequency code or BOJ label such as MONTHLY. W or WEEKLY selects every weekly variant.',
+      ),
   })
   .describe('Database, layer path and frequency from boj_list_reference.');
 
@@ -60,19 +60,14 @@ function sharedLayer(rows: SeriesMetadata[]) {
 export const bojGetSeriesObservations = tool('boj_get_series_observations', {
   description:
     'Retrieve published BOJ observations by series codes or database branch. Returns the latest observations in each requested window, with cursors for more results. May create or reuse a canvas table with the complete window for SQL.',
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: false,
-    idempotentHint: false,
-    openWorldHint: true,
-  },
+  annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true },
   input: z
     .strictObject({
       codes: codesSchema
         .optional()
         .describe('Ordered series codes. Supply either codes or branch.'),
       branch: branchSchema.optional().describe('Database branch. Supply either branch or codes.'),
-      ...observationFields,
+      ...observationFields('boj_get_series_observations'),
     })
     .refine(
       ({ branch, codes }) => Boolean(branch) !== Boolean(codes),
@@ -116,6 +111,13 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       recovery: observationCapacityRecovery,
     },
     {
+      reason: 'invalid_database',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "A qualified DB'CODE identifier names an unknown database.",
+      recovery: 'Choose a code from boj_list_reference with topic databases.',
+    },
+    {
       reason: 'ambiguous_code',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A bare code identifies multiple series.',
@@ -131,7 +133,9 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
   handler(input, ctx) {
     const { codes, branch } = input;
     if (codes) {
-      const normalized = [...new Set(codes.map((code) => code.trim().toUpperCase()))];
+      const normalized = [
+        ...new Set(codes.map((code) => normalizeQualifiedCode(code) ?? code.trim().toUpperCase())),
+      ];
       return runBojObservations(
         'boj_get_series_observations',
         { codes: normalized },

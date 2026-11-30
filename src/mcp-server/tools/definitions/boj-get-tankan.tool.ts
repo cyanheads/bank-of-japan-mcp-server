@@ -4,6 +4,8 @@
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import type { TankanUnavailable } from '@/services/boj-catalog.js';
+import { qualifiedCode } from '@/services/boj-catalog-model.js';
 import { runBojObservations } from '@/services/boj-observations.js';
 import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
@@ -79,17 +81,34 @@ const decoded = z
     detail_item: component,
   })
   .describe('Decoded BOJ Tankan series code.');
+
+function tankanRecovery(unavailable: readonly TankanUnavailable[], includeDiscontinued: boolean) {
+  const discontinued =
+    !includeDiscontinued &&
+    unavailable.some(({ discontinuedFrequencies }) => discontinuedFrequencies.length > 0);
+  const alternatives = new Set(
+    unavailable.flatMap(({ availableSeriesTypes }) => availableSeriesTypes),
+  );
+  if (discontinued && alternatives.size)
+    return 'Check each unavailable combination for discontinuedFrequencies to use with include_discontinued: true or availableSeriesTypes to use as series_type.';
+  if (discontinued)
+    return 'Set include_discontinued to true and use a frequency listed in discontinuedFrequencies for the combination.';
+  if (!alternatives.size) return;
+  if (
+    unavailable.every(
+      ({ availableSeriesTypes }) => availableSeriesTypes.length === alternatives.size,
+    )
+  )
+    return `Set series_type to one of the availableSeriesTypes: ${[...alternatives].join(', ')}.`;
+  return `Choose a series_type from availableSeriesTypes for each unavailable combination: ${[...alternatives].join(', ')}.`;
+}
+
 export const bojGetTankan = tool('boj_get_tankan', {
   description:
     'Retrieve Tankan survey observations by item, industry, enterprise size and horizon. Defaults to four headline business conditions DIs for large manufacturers and nonmanufacturers. Browse published codes with boj_list_reference and topic tankan_codes.',
-  annotations: {
-    readOnlyHint: false,
-    idempotentHint: false,
-    destructiveHint: false,
-    openWorldHint: true,
-  },
+  annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true },
   input: z.object({
-    ...observationFields,
+    ...observationFields('boj_get_tankan'),
     item: optionalText(
       'Survey item code or published label. Defaults to business conditions (601).',
     ),
@@ -204,14 +223,19 @@ export const bojGetTankan = tool('boj_get_tankan', {
           generation: roster.generation,
           stale: roster.stale,
           unavailable: roster.unavailable,
-          deferred_codes: roster.rows.slice(offset + limit).map((r) => `${r.db}'${r.code}`),
+          deferred_codes: roster.rows.slice(offset + limit).map((r) => qualifiedCode(r.db, r.code)),
         };
       },
       ctx,
     );
     if (!('series' in result)) return result;
+    const hint =
+      result.series_total === 0 && !result.hint && result.unavailable
+        ? tankanRecovery(result.unavailable, dim.includeDiscontinued)
+        : undefined;
     return {
       ...result,
+      ...(hint && { hint }),
       series: result.series.map((r) => ({ ...r, dimensions: decodeTankan(r.code) })),
     };
   },

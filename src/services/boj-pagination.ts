@@ -24,7 +24,7 @@ export function fingerprint(parts: unknown): string {
 }
 
 /** Read the offset before lookup; verify the returned source generation before emitting the page. */
-export function readPosition(cursor: string | undefined, selection: string) {
+export function readPosition(cursor: string | undefined, selection: string, legacy?: string) {
   if (!cursor) return { offset: 0, generation: undefined };
   let decoded: unknown;
   try {
@@ -33,7 +33,8 @@ export function readPosition(cursor: string | undefined, selection: string) {
     throw staleCursor();
   }
   const parsed = positionSchema.safeParse(decoded);
-  if (!parsed.success || parsed.data[1] !== selection) throw staleCursor();
+  if (!parsed.success || (parsed.data[1] !== selection && parsed.data[1] !== legacy))
+    throw staleCursor();
   return { offset: parsed.data[3], generation: parsed.data[2] };
 }
 

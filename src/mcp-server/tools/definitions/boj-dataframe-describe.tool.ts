@@ -8,12 +8,15 @@ import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { internalError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { missingBojCanvasTable, withBojCanvas } from '@/services/boj-canvas.js';
 import { decodeBojCanvasCursor, encodeBojCanvasCursor } from '@/services/boj-canvas-cursor.js';
+import { qualifiedCode } from '@/services/boj-catalog-model.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
+import { optionalText, qualifiedCodeSchema } from '../boj-schemas.js';
 
 const seriesSchema = z
   .object({
     db: z.string().describe('BOJ database identifier.'),
     code: z.string().describe('BOJ series code.'),
+    qualified_code: qualifiedCodeSchema,
     name: z.string().describe('Published series name.'),
     unit: z.string().describe('Published measurement unit.'),
     frequency: z.string().describe('Native BOJ observation frequency.'),
@@ -34,18 +37,14 @@ export const bojDataframeDescribe = tool('boj_dataframe_describe', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     canvas_id: CanvasIdSchema,
-    table_name: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Name of one staged table. Omit to list all tables.'),
+    table_name: optionalText('Name of one staged table. Omit to list all tables.'),
     limit: z
       .number()
       .int()
       .positive()
       .default(25)
       .describe('Manifest entries per table, capped at 100.'),
-    cursor: z.string().optional().describe('Continuation for the named table and the same limit.'),
+    cursor: optionalText('Continuation for the named table and the same limit.'),
   }),
   output: z.object({
     canvas_id: CanvasIdSchema,
@@ -137,7 +136,10 @@ export const bojDataframeDescribe = tool('boj_dataframe_describe', {
         if (!manifest) throw internalError('Missing BOJ series manifest for staged table.');
         const request = ['manifest', instance.tenantId, instance.canvasId, table.name, limit];
         const offset = decodeBojCanvasCursor(request, input.cursor);
-        const series = manifest.slice(offset, offset + limit);
+        const series = manifest.slice(offset, offset + limit).map((entry) => ({
+          ...entry,
+          qualified_code: qualifiedCode(entry.db, entry.code),
+        }));
         const next = offset + series.length;
         return {
           table_name: table.name,

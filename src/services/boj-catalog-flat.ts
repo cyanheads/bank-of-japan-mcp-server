@@ -126,8 +126,10 @@ export function createFlatCatalog(directory: string): CatalogStorage {
     async select(snapshot, filter, limit, offset, signal) {
       let total = 0;
       const rows: SeriesMetadata[] = [];
+      const codes = filter.codes && new Set(filter.codes);
       const seen = filter.uniqueCodes ? new Set<string>() : undefined;
       for await (const row of readRows(snapshot, signal)) {
+        if (codes && !codes.has(row.code)) continue;
         if (!matchesCatalogRow(row, filter)) continue;
         if (seen?.has(row.code)) continue;
         seen?.add(row.code);

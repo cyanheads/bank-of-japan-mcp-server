@@ -16,6 +16,10 @@ export type LayerRequest = {
 export type PlannedSeries = {
   metadata: SeriesMetadata;
   frequency: NativeFrequency;
+  /** Caller window in native periods. Exported observations are trimmed to it. */
+  startPeriod: string | undefined;
+  endPeriod: string | undefined;
+  /** The window clipped to the catalog's recorded range, where an omitted series is unexplained. */
   first: string;
   last: string;
   recordedStart: string | null;
@@ -61,8 +65,19 @@ export function planObservations(
     const recordedEnd = recordedPeriod(metadata.end, frequency);
     const first = [window.startPeriod ?? '', recordedStart ?? ''].sort().at(-1) ?? '';
     const last = [window.endPeriod ?? '~', recordedEnd ?? '~'].sort()[0] ?? '~';
-    const row = { metadata, frequency, first, last, recordedStart, recordedEnd };
-    if (first > last && !branch) return row;
+    const { startPeriod, endPeriod } = window;
+    const row = {
+      metadata,
+      frequency,
+      startPeriod,
+      endPeriod,
+      first,
+      last,
+      recordedStart,
+      recordedEnd,
+    };
+    // The daily catalog's recorded end can trail BOJ, so only its recorded start skips a request.
+    if (!branch && endPeriod && recordedStart && endPeriod < recordedStart) return row;
     const key = branch ? metadata.db : `${metadata.db}/${frequency}`;
     let group = groups.get(key);
     if (!group) {

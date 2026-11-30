@@ -9,12 +9,14 @@ import {
   type CatalogStorage,
   type LayerPosition,
   normalizeSearch,
+  qualifiedCode,
   refreshDay,
   type SeriesMetadata,
 } from './boj-catalog-model.js';
 import { createSqliteCatalog, nativeCatalogUnavailable } from './boj-catalog-sqlite.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 import { fingerprint } from './boj-pagination.js';
+import { TANKAN_REFERENCE } from './boj-tankan-codebook.js';
 
 export type { SeriesMetadata } from './boj-catalog-model.js';
 export type BojCatalog = ReturnType<typeof createBojCatalog>;
@@ -56,6 +58,16 @@ interface TankanSelection {
   sizes: readonly string[];
 }
 
+/** Catalog-backed availability for an unselected Tankan combination. */
+export interface TankanUnavailable {
+  availableFrequencies: string[];
+  availableSeriesTypes: string[];
+  discontinuedFrequencies: string[];
+  horizon: string;
+  industry: string;
+  size: string;
+}
+
 interface CatalogJob {
   checkpoint?: string | undefined;
   db: string;
@@ -67,12 +79,29 @@ interface CatalogJob {
 const ALL_CODES = BOJ_DATABASES.map(({ code }) => code).sort();
 const GLOBAL_SEARCH_CODES = ALL_CODES.filter((code) => code !== 'CO');
 const TANKAN_WIRE_FREQUENCIES = ['CQ', 'FH', 'FY'] as const;
-const CODE_FORMAT = /^(?:([A-Z0-9]+)')?([^\s',]+)$/u;
+const TANKAN_SERIES_TYPES = TANKAN_REFERENCE.filter(
+  ({ dimension }) => dimension === 'series_type',
+).map(({ code }) => code);
+const QUALIFIED_CODE = /^([A-Za-z0-9]+)['’＇]([^\s,'’＇]+)$/u;
+const BARE_CODE = /^[^\s,'’＇]+$/u;
+
+/** Canonicalize identifier spelling without changing literal search terms. */
+export function normalizeQualifiedCode(value: string): string | undefined {
+  const match = QUALIFIED_CODE.exec(value.trim());
+  const prefix = match?.[1]?.toUpperCase();
+  const code = match?.[2];
+  if (!prefix || !code) return undefined;
+  if (ALL_CODES.includes(prefix) || (/[A-Z]/.test(prefix) && /\d/.test(prefix))) {
+    return qualifiedCode(prefix, code.toUpperCase());
+  }
+  return undefined;
+}
 
 function databaseCode(value: string): string {
   const code = value.trim().toUpperCase();
   if (!ALL_CODES.includes(code)) {
     throw validationError('Unknown BOJ database. Use boj_list_reference with topic databases.', {
+      reason: 'invalid_database',
       db: code,
     });
   }
@@ -81,15 +110,20 @@ function databaseCode(value: string): string {
 
 function seriesIdentity(value: string) {
   const code = value.trim().toUpperCase();
-  const match = CODE_FORMAT.exec(code);
-  if (!match?.[2])
-    throw validationError("Use a bare series code or a qualified DB'CODE identifier.", { code });
-  return { original: code, db: match[1] ? databaseCode(match[1]) : undefined, code: match[2] };
+  const match = QUALIFIED_CODE.exec(value.trim());
+  if (match?.[1] && match[2]) {
+    const db = databaseCode(match[1]);
+    const series = match[2].toUpperCase();
+    return { original: qualifiedCode(db, series), db, code: series };
+  }
+  if (BARE_CODE.test(code)) return { original: code, db: undefined, code };
+  throw validationError("Use a bare series code or a qualified DB'CODE identifier.", { code });
 }
 
 function freshness(snapshot: CatalogGeneration): CatalogStaleness | null {
-  const ageMs = Math.max(0, Date.now() - Date.parse(snapshot.refreshedAt));
-  return refreshDay(Date.parse(snapshot.refreshedAt)) !== refreshDay()
+  const refreshedAt = Date.parse(snapshot.refreshedAt);
+  const ageMs = Math.max(0, Date.now() - refreshedAt);
+  return refreshDay(refreshedAt) !== refreshDay()
     ? { db: snapshot.db, refreshedAt: snapshot.refreshedAt, ageMs }
     : null;
 }
@@ -250,17 +284,22 @@ export function createBojCatalog() {
   return {
     async search(input: Search, signal: AbortSignal) {
       const query = input.query?.trim();
-      const qualified = query?.includes("'") ? CODE_FORMAT.exec(query.toUpperCase()) : null;
-      const qualifiedDb =
-        qualified?.[1] && ALL_CODES.includes(qualified[1]) ? qualified[1] : undefined;
+      const identity = query && normalizeQualifiedCode(query);
+      const qualified = identity ? seriesIdentity(identity) : undefined;
+      const qualifiedDb = qualified?.db;
       const database = input.db ? databaseCode(input.db) : qualifiedDb;
       if (qualifiedDb && database !== qualifiedDb) {
-        throw validationError('The qualified series code belongs to a different database.', {
-          db: database,
-          qualifiedDb,
-        });
+        throw validationError(
+          `The qualified series code belongs to ${qualifiedDb}, not ${database}.`,
+          {
+            reason: 'database_mismatch',
+            db: database,
+            qualifiedDb,
+            recovery: { hint: `Omit db or set it to ${qualifiedDb}.` },
+          },
+        );
       }
-      const exact = qualifiedDb ? qualified?.[2] : query?.toUpperCase();
+      const exact = qualified?.code ?? query?.toUpperCase();
       const tokens = query ? normalizeSearch(query).split(/\s+/u).filter(Boolean) : [];
       const prepared = await prepare(database ? [database] : GLOBAL_SEARCH_CODES, signal, {
         global: !database,
@@ -271,11 +310,10 @@ export function createBojCatalog() {
       const rows: SeriesMetadata[] = [];
       let remainingOffset = input.offset;
       let total = 0;
-      const passOrder: CatalogFilter['exactMode'][] =
-        exact && CODE_FORMAT.test(query?.toUpperCase() ?? '')
-          ? qualifiedDb
-            ? ['only']
-            : ['only', 'exclude']
+      const passOrder: CatalogFilter['exactMode'][] = qualified
+        ? ['only']
+        : exact && BARE_CODE.test(exact)
+          ? ['only', 'exclude']
           : [undefined];
       const passes = passOrder.map((exactMode) => ({ ...filter, ...(exactMode && { exactMode }) }));
       for (const pass of passes) {
@@ -361,9 +399,9 @@ export function createBojCatalog() {
         else if (matches.length > 1)
           ambiguous.set(
             identity.original,
-            matches.map((row) => `${row.db}'${row.code}`),
+            matches.map(({ db, code }) => qualifiedCode(db, code)),
           );
-        else resolved.set(`${match.db}'${match.code}`, match);
+        else resolved.set(qualifiedCode(match.db, match.code), match);
       }
       return {
         ...readyState(snapshots),
@@ -373,16 +411,25 @@ export function createBojCatalog() {
       };
     },
 
-    async layers(db: string, { limit, offset }: Page, signal: AbortSignal) {
+    async layers(
+      db: string,
+      { limit, offset }: Page,
+      signal: AbortSignal,
+      parent?: readonly number[],
+    ) {
       const prepared = await prepare([databaseCode(db)], signal);
       if ('status' in prepared) return prepared;
       const { snapshots, store } = prepared;
       const [snapshot] = snapshots;
       if (!snapshot) throw new Error('Ready catalog has no database generation.');
-      return {
-        ...readyState(snapshots),
-        ...(await store.select(snapshot, { headers: true }, limit, offset, signal)),
-      };
+      const state = readyState(snapshots);
+      if (parent?.length === 5) return { ...state, rows: [], total: 0 };
+      // A child has one positive position after the parent and zeros at all deeper positions.
+      const filter: CatalogFilter = { headers: true };
+      if (parent) {
+        filter.layer = [...parent, '*', ...Array.from({ length: 4 - parent.length }, () => 0)];
+      }
+      return { ...state, ...(await store.select(snapshot, filter, limit, offset, signal)) };
     },
 
     async databases(signal: AbortSignal) {
@@ -438,34 +485,91 @@ export function createBojCatalog() {
       const { snapshots, store } = prepared;
       const [snapshot] = snapshots;
       if (!snapshot) throw new Error('Ready catalog has no CO generation.');
-      const combinations: { industry: string; size: string; horizon: string; codes: string[] }[] =
-        [];
+      const combinations = [];
       for (const industry of new Set(input.industries)) {
         for (const size of new Set(input.sizes)) {
           for (const horizon of new Set(input.horizons)) {
-            const codes = TANKAN_WIRE_FREQUENCIES.map(
-              (wire) =>
-                `TK99${input.aggregation}${industry}${input.item}${input.seriesType}${wire}${horizon}${size}${input.detailItem}`,
-            );
-            combinations.push({ industry, size, horizon, codes });
+            const code = (seriesType: string, wire: string) =>
+              `TK99${input.aggregation}${industry}${input.item}${seriesType}${wire}${horizon}${size}${input.detailItem}`;
+            const exactCodes = TANKAN_WIRE_FREQUENCIES.map((wire) => code(input.seriesType, wire));
+            combinations.push({ industry, size, horizon, code, exactCodes });
           }
         }
       }
-      const codes = combinations.flatMap((combination) => combination.codes);
+      const activeOnly = !input.includeDiscontinued;
+      const codes = combinations.flatMap(({ exactCodes }) => exactCodes);
       const { rows } = await store.select(
         snapshot,
-        { codes, activeOnly: !input.includeDiscontinued, uniqueCodes: true },
+        { codes, activeOnly, uniqueCodes: true },
         codes.length,
         0,
         signal,
       );
-      const byCode = new Map(rows.map((row) => [row.code, row.frequency]));
-      const unavailable = combinations.flatMap(({ industry, size, horizon, codes: candidates }) => {
-        const availableFrequencies = candidates.flatMap((code) => byCode.get(code) ?? []);
+      const byCode = new Map(rows.map((row) => [row.code, row]));
+      const unselected = combinations.flatMap((combination) => {
+        const availableFrequencies = combination.exactCodes.flatMap(
+          (code) => byCode.get(code)?.frequency ?? [],
+        );
         return availableFrequencies.includes(input.frequency)
           ? []
-          : [{ industry, size, horizon, availableFrequencies }];
+          : [{ ...combination, availableFrequencies }];
       });
+      const unavailable: TankanUnavailable[] = [];
+      if (unselected.length) {
+        const wire = input.frequency === 'Q' ? 'CQ' : input.frequency;
+        const alternatives = TANKAN_SERIES_TYPES.filter((type) => type !== input.seriesType);
+        // A duplicate with an active occurrence is not available only as discontinued.
+        const exactChecks = unselected.flatMap(({ exactCodes }) =>
+          exactCodes.filter((code) =>
+            activeOnly ? !byCode.has(code) : byCode.get(code)?.discontinued,
+          ),
+        );
+        const alternateCodes = unselected.flatMap(({ code }) =>
+          alternatives.map((type) => code(type, wire)),
+        );
+        // Read the candidate occurrences in one batch so the portable catalog scans once on misses.
+        const diagnostics = await store.select(
+          snapshot,
+          { codes: [...exactChecks, ...alternateCodes] },
+          snapshot.count,
+          0,
+          signal,
+        );
+        const activeCodes = new Set<string>();
+        const discontinuedByCode = new Map<string, string>();
+        const availableAlternates = new Set<string>();
+        for (const row of diagnostics.rows) {
+          if (!row.discontinued) activeCodes.add(row.code);
+          else if (!discontinuedByCode.has(row.code))
+            discontinuedByCode.set(row.code, row.frequency);
+          if (row.frequency === input.frequency && (!activeOnly || !row.discontinued))
+            availableAlternates.add(row.code);
+        }
+        for (const {
+          industry,
+          size,
+          horizon,
+          code,
+          exactCodes,
+          availableFrequencies,
+        } of unselected) {
+          const discontinuedFrequencies = exactCodes.flatMap((candidate) => {
+            if (activeOnly) return discontinuedByCode.get(candidate) ?? [];
+            const row = byCode.get(candidate);
+            return row?.discontinued && !activeCodes.has(candidate) ? [row.frequency] : [];
+          });
+          unavailable.push({
+            industry,
+            size,
+            horizon,
+            availableFrequencies,
+            discontinuedFrequencies,
+            availableSeriesTypes: alternatives.filter((type) =>
+              availableAlternates.has(code(type, wire)),
+            ),
+          });
+        }
+      }
       return {
         ...readyState(snapshots),
         rows: rows.filter(({ frequency }) => frequency === input.frequency),

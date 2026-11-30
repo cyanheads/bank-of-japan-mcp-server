@@ -149,6 +149,7 @@ it('falls back through paged daily history and compresses the basic rate into ef
     next_cursor: null,
     has_more: false,
   });
+  expect(await read({ limit: 1, cursor: ' ' })).toEqual(first);
   expect(
     requests.map((url) => [
       url.searchParams.get('db'),

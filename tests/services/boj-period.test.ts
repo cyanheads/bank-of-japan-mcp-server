@@ -45,3 +45,9 @@ it.each([
     expect.objectContaining({ data: { reason: 'invalid_period' } }),
   );
 });
+
+it('names the year range only when a well-formed bound falls outside it', () => {
+  expect(() => dateWindow('D', '20261101')).toThrow('Invalid BOJ date bound 20261101.');
+  expect(() => dateWindow('D', '20261101')).not.toThrow('1850');
+  expect(() => dateWindow('D', '2051')).toThrow('outside the supported years 1850 to 2050');
+});

@@ -36,6 +36,11 @@ export const catalogRowSchema = z.object({
 export type CatalogRow = z.infer<typeof catalogRowSchema>;
 export type SeriesMetadata = CatalogRow & { publication: string };
 
+/** The database-scoped spelling accepted by BOJ data requests. */
+export function qualifiedCode(db: string, code: string): string {
+  return `${db}'${code}`;
+}
+
 export const generationSchema = z.object({
   db: z.string(),
   id: z.string().uuid(),
@@ -147,10 +152,9 @@ export function matchesLayer(row: CatalogRow, layer: readonly LayerPosition[]): 
   );
 }
 
-export function matchesCatalogRow(row: CatalogRow, filter: CatalogFilter): boolean {
+export function matchesCatalogRow(row: CatalogRow, filter: Omit<CatalogFilter, 'codes'>): boolean {
   if (Boolean(filter.headers) !== (row.code === '')) return false;
   if (filter.activeOnly && row.discontinued) return false;
-  if (filter.codes && !filter.codes.includes(row.code)) return false;
   if (filter.frequency && !matchesFrequency(row.frequency, filter.frequency)) return false;
   if (filter.layer && !matchesLayer(row, filter.layer)) return false;
   if (filter.exactMode === 'only') return row.code === filter.exact;

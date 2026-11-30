@@ -9,6 +9,7 @@ import { bojListReference } from '@/mcp-server/tools/definitions/boj-list-refere
 import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
 import { createFlatCatalog } from '@/services/boj-catalog-flat.js';
 import { createSqliteCatalog } from '@/services/boj-catalog-sqlite.js';
+import { fingerprint } from '@/services/boj-pagination.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
 import {
   expectToolError,
@@ -103,12 +104,77 @@ afterEach(async () => {
 const search = async (input: Parameters<typeof runToolContract<typeof bojSearchSeries>>[1]) =>
   resultPayload(await runToolContract(bojSearchSeries, input), bojSearchSeries.output.parse);
 
+it('searches ordinary possessives literally', async () => {
+  publishedRows = [
+    metadataRow('MENS', { NAME_OF_TIME_SERIES: "Men's clothing" }),
+    metadataRow('OTHER', { NAME_OF_TIME_SERIES: 'Mens clothing' }),
+  ];
+  expect(await search({ db: 'FM08', query: "men's" })).toMatchObject({
+    total: 1,
+    series: [{ code: 'MENS', name: "Men's clothing" }],
+  });
+});
+
+it('shares qualified search cursors across separators and recognizes CO', async () => {
+  publishedRows = [metadataRow('USD', { LAYER2: 1 }), metadataRow('USD', { LAYER2: 2 })];
+  const first = await search({ query: "CO'USD", limit: 1 });
+  expect(first).toMatchObject({
+    total: 2,
+    series: [{ db: 'CO', code: 'USD', layer: [1, 1, 0, 0, 0] }],
+    has_more: true,
+  });
+  for (const query of ['co’usd', 'CO＇USD']) {
+    expect(await search({ query, limit: 1, cursor: first.next_cursor ?? '' })).toMatchObject({
+      total: 2,
+      series: [{ db: 'CO', code: 'USD', layer: [1, 2, 0, 0, 0] }],
+      next_cursor: null,
+    });
+  }
+  const [version, , generation, offset] = JSON.parse(
+    Buffer.from(first.next_cursor ?? '', 'base64url').toString(),
+  );
+  const query = "co'usd";
+  const legacy = fingerprint(['search', query, undefined, undefined, true, 1]);
+  const cursor = Buffer.from(JSON.stringify([version, legacy, generation, offset])).toString(
+    'base64url',
+  );
+  expect(await search({ query, limit: 1, cursor })).toMatchObject({
+    series: [{ db: 'CO', code: 'USD', layer: [1, 2, 0, 0, 0] }],
+    next_cursor: null,
+  });
+  expect(fetched).toEqual(['CO']);
+});
+
+it('rejects unknown and conflicting qualified search databases before catalog I/O', async () => {
+  for (const separator of ["'", '’', '＇']) {
+    expectToolError(
+      await runToolContract(bojSearchSeries, { query: `FM8${separator}USD`, db: 'FM08' }),
+      'invalid_database',
+      'boj_list_reference',
+    );
+    expectToolError(
+      await runToolContract(bojSearchSeries, { query: `CO${separator}USD`, db: 'FM08' }),
+      'database_mismatch',
+      'set it to CO',
+    );
+  }
+  expect(fetched).toEqual([]);
+  expect(await readdir(directory)).toEqual([]);
+});
+
 it('loads one database on demand, paginates bilingual literal matches, and preserves blanks', async () => {
   const input = { db: ' fm08 ', query: 'ドル exchange', limit: 1 };
   const first = await search(input);
   expect(first).toMatchObject({
     series: [
-      { code: 'TEST-SECOND', nameJa: '為替レート', unitJa: '', notesJa: 'ドル', ordinal: 3 },
+      {
+        code: 'TEST-SECOND',
+        qualified_code: "FM08'TEST-SECOND",
+        nameJa: '為替レート',
+        unitJa: '',
+        notesJa: 'ドル',
+        ordinal: 3,
+      },
     ],
     total: 3,
     has_more: true,
@@ -128,6 +194,22 @@ it('loads one database on demand, paginates bilingual literal matches, and prese
     series: [{ code: 'WEEK', frequency: 'W5' }],
     notice: expect.stringContaining('applied 100'),
   });
+  for (const [frequency, codes] of [
+    ['weekly', ['WEEK']],
+    ['Weekly(Friday)', ['WEEK']],
+    ['WEEKLY(MONDAY)', []],
+    [' monthly ', ['TEST-SECOND', 'USD']],
+  ] as const) {
+    expect(
+      (await search({ db: 'FM08', frequency })).series.map(({ code }) => code),
+      frequency,
+    ).toEqual(codes);
+  }
+  expectToolError(
+    await runToolContract(bojSearchSeries, { db: 'FM08', frequency: 'WEEKLY (MONDAY)' }),
+    'invalid_frequency',
+    'boj_list_reference',
+  );
   expect(await search({ db: 'FM08', query: 'no results here' })).toMatchObject({
     total: 0,
     series: [],
@@ -344,6 +426,10 @@ it('pages bilingual layer headers and validates filters on reference topics', as
     layers: [{ name: 'Rates', layer: [1, 0, 0, 0, 0] }],
     has_more: true,
   });
+  expect(first.layers?.[0]).not.toHaveProperty('qualified_code');
+  expect(JSON.parse(Buffer.from(first.next_cursor ?? '', 'base64url').toString())[1]).toBe(
+    'ZH4w4lrN29PNGo7R6-A4W9hemkwAc4oBYJVRI9Jt0-A',
+  );
   const next = resultPayload(
     await runToolContract(bojListReference, {
       ...input,
@@ -363,6 +449,106 @@ it('pages bilingual layer headers and validates filters on reference topics', as
     await runToolContract(bojListReference, { topic: 'coverage_gaps', db: 'FM08' }),
     'invalid_reference_filter',
   );
+});
+
+it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (backend) => {
+  if (backend === 'portable')
+    nativeDriver.error = Object.assign(new Error('Native binding could not load.'), {
+      code: 'ERR_DLOPEN_FAILED',
+    });
+  publishedRows = [
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Parent' }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Child 4', LAYER3: 4 }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Grandchild', LAYER3: 4, LAYER4: 2 }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Child 1', LAYER3: 1 }),
+    metadataRow('SERIES', { LAYER3: 2 }),
+    ...Array.from({ length: 101 }, (_, i) =>
+      metadataRow('', { NAME_OF_TIME_SERIES: `Other child ${i + 1}`, LAYER2: 3, LAYER3: i + 1 }),
+    ),
+  ];
+  const read = async (input: Parameters<typeof runToolContract<typeof bojListReference>>[1]) =>
+    resultPayload(await runToolContract(bojListReference, input), bojListReference.output.parse);
+  const input = { topic: 'layers', db: 'FM08', limit: 1 } as const;
+  const first = await read({ ...input, layer: '1, 2' });
+  expect(first).toMatchObject({
+    total: 2,
+    layers: [{ name: 'Child 4', layer: [1, 2, 4, 0, 0] }],
+    has_more: true,
+  });
+  const cursor = first.next_cursor ?? '';
+  expect(await read({ ...input, layer: [1, 2], cursor })).toMatchObject({
+    total: 2,
+    layers: [{ name: 'Child 1', layer: [1, 2, 1, 0, 0] }],
+    next_cursor: null,
+  });
+  expect(await read({ ...input, layer: [1, 2, 4] })).toMatchObject({
+    total: 1,
+    layers: [{ name: 'Grandchild', layer: [1, 2, 4, 2, 0] }],
+  });
+  const capped = await read({ ...input, layer: [1, 3], limit: 101 });
+  expect(capped).toMatchObject({
+    total: 101,
+    has_more: true,
+    notice: 'Requested 101 entries; applied 100.',
+  });
+  expect(capped.layers).toHaveLength(100);
+  expect(
+    await read({ ...input, layer: '1,3', limit: 100, cursor: capped.next_cursor ?? '' }),
+  ).toMatchObject({
+    total: 101,
+    layers: [{ name: 'Other child 101', layer: [1, 3, 101, 0, 0] }],
+    next_cursor: null,
+  });
+  for (const layer of [
+    [1, 2, 4, 2],
+    [1, 2, 4, 2, 9],
+  ]) {
+    expect(await read({ ...input, layer })).toMatchObject({
+      total: 0,
+      layers: [],
+      next_cursor: null,
+    });
+  }
+  for (const layer of [undefined, [1, 3]]) {
+    expectToolError(
+      await runToolContract(bojListReference, { ...input, ...(layer && { layer }), cursor }),
+      'invalid_cursor',
+    );
+  }
+  const full = await read(input);
+  expectToolError(
+    await runToolContract(bojListReference, {
+      ...input,
+      layer: [1, 2],
+      cursor: full.next_cursor ?? '',
+    }),
+    'invalid_cursor',
+  );
+  expectToolError(
+    await runToolContract(bojListReference, { topic: 'frequencies', layer: [1] }),
+    'invalid_reference_filter',
+    'layer',
+  );
+  expect(bojListReference.input.safeParse({ ...input, layer: [1, '*'] }).success).toBe(false);
+  for (const layer of ['1,*', '1,0', [1, 0], '9007199254740993']) {
+    const invalid = await runToolContract(bojListReference, { ...input, layer });
+    expect(invalid).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: -32602 } },
+      content: [{ type: 'text', text: expect.stringContaining('layer') }],
+    });
+  }
+
+  const [version, selection, generation] = JSON.parse(Buffer.from(cursor, 'base64url').toString());
+  expect(
+    await read({
+      ...input,
+      layer: [1, 2],
+      cursor: Buffer.from(JSON.stringify([version, selection, generation, 20])).toString(
+        'base64url',
+      ),
+    }),
+  ).toMatchObject({ total: 2, layers: [], next_cursor: null });
 });
 
 it('serves static reference pages on a cold catalog', async () => {
@@ -434,6 +620,15 @@ it.each([
   expect(fetched).toEqual(['FM08']);
 });
 
+it('rejects a db filter that contradicts a qualified query before loading a catalog', async () => {
+  expectToolError(
+    await runToolContract(bojSearchSeries, { query: "fm08'usd", db: 'MD09' }),
+    'database_mismatch',
+    'set it to FM08',
+  );
+  expect(fetched).toEqual([]);
+});
+
 it('propagates storage failures outside the native-driver fallback cases', async () => {
   nativeDriver.error = Object.assign(new Error('Read-only cache directory'), { code: 'EROFS' });
   const result = await runToolContract(bojSearchSeries, { db: 'FM08' });
@@ -441,3 +636,65 @@ it('propagates storage failures outside the native-driver fallback cases', async
   expect(await readdir(directory)).toEqual([]);
   expect(fetched).toEqual([]);
 });
+
+it.each(['SQLite', 'portable'])(
+  'keeps Tankan exact and alternate availability consistent on %s',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Driver unavailable.'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    const row = (typeFrequency: string, frequency: string, discontinued = false) =>
+      metadataRow(`TK99F1140601${typeFrequency}01000`, {
+        FREQUENCY: frequency,
+        NAME_OF_TIME_SERIES: discontinued ? '(Discontinued) Fixture' : 'Active fixture',
+      });
+    publishedRows = [
+      row('GFH', 'SEMIANNUAL(SEP)', true),
+      row('GFH', 'SEMIANNUAL(SEP)'),
+      row('GCQ', 'QUARTERLY', true),
+      row('DFY', 'ANNUAL(MAR)', true),
+      row('DFY', 'ANNUAL(MAR)'),
+      row('BFY', 'ANNUAL(MAR)', true),
+    ];
+    const input = {
+      aggregation: 'F',
+      detailItem: '000',
+      frequency: 'FY',
+      horizons: ['0'],
+      includeDiscontinued: false,
+      industries: ['1140'],
+      item: '601',
+      seriesType: 'G',
+      sizes: ['1'],
+    };
+    const select = (includeDiscontinued: boolean) =>
+      getCatalog().selectTankan({ ...input, includeDiscontinued }, new AbortController().signal);
+    await expect(select(false)).resolves.toMatchObject({
+      rows: [],
+      unavailable: [
+        {
+          industry: '1140',
+          size: '1',
+          horizon: '0',
+          availableFrequencies: ['FH'],
+          discontinuedFrequencies: ['Q'],
+          availableSeriesTypes: ['D'],
+        },
+      ],
+    });
+    await expect(select(true)).resolves.toMatchObject({
+      rows: [],
+      unavailable: [
+        {
+          industry: '1140',
+          size: '1',
+          horizon: '0',
+          availableFrequencies: ['Q', 'FH'],
+          discontinuedFrequencies: ['Q'],
+          availableSeriesTypes: ['B', 'D'],
+        },
+      ],
+    });
+  },
+);

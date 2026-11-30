@@ -118,6 +118,22 @@ export const bojListReference = tool('boj_list_reference', {
         'Choose databases for database codes, layers for branch paths, frequencies for native period formats, tankan_codes for survey dimensions, policy_rates for rate series, coverage_gaps for related sources, or attribution for BOJ source credit.',
       ),
     db: optionalText('Database code, required for layers.'),
+    layer: z
+      .union([
+        z
+          .array(z.number().int().positive().describe('One-based position.'))
+          .min(1)
+          .max(5)
+          .describe('Parent positions in order from the root.'),
+        z
+          .string()
+          .trim()
+          .regex(/^[1-9]\d*(?:\s*,\s*[1-9]\d*){0,4}$/)
+          .refine((value) => value.split(',').every((part) => Number.isSafeInteger(Number(part))))
+          .describe('Comma-separated parent path, such as 1,2.'),
+      ])
+      .optional()
+      .describe('Parent path for layers. Return only its immediate child headers.'),
     dimension: z
       .enum(dimensions)
       .optional()
@@ -183,7 +199,7 @@ export const bojListReference = tool('boj_list_reference', {
       reason: 'invalid_reference_filter',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A filter does not apply to the chosen topic.',
-      recovery: 'Use db only with layers and dimension only with tankan_codes.',
+      recovery: 'Use db and layer only with layers and dimension only with tankan_codes.',
     },
   ],
   async handler(input, ctx) {
@@ -191,9 +207,21 @@ export const bojListReference = tool('boj_list_reference', {
       limit = Math.min(input.limit, 100);
     if (input.topic === 'layers' && !db)
       throw ctx.fail('database_required', 'Supply db for the layers topic.');
-    if ((db && input.topic !== 'layers') || (input.dimension && input.topic !== 'tankan_codes'))
+    if (
+      ((db || input.layer !== undefined) && input.topic !== 'layers') ||
+      (input.dimension && input.topic !== 'tankan_codes')
+    )
       throw ctx.fail('invalid_reference_filter', 'The filter does not apply to this topic.');
-    const key = fingerprint(['reference', input.topic, db, input.dimension, limit]);
+    const parent =
+      typeof input.layer === 'string' ? input.layer.split(',').map(Number) : input.layer;
+    const key = fingerprint([
+      'reference',
+      input.topic,
+      db,
+      input.dimension,
+      limit,
+      ...(parent ? [parent] : []),
+    ]);
     const pos = readPosition(input.cursor, key);
     const base = {
       topic: input.topic,
@@ -202,7 +230,12 @@ export const bojListReference = tool('boj_list_reference', {
     if (input.limit > limit)
       ctx.enrich.notice(`Requested ${input.limit} entries; applied ${limit}.`);
     if (input.topic === 'layers' && db) {
-      const result = await getCatalog().layers(db, { limit, offset: pos.offset }, ctx.signal);
+      const result = await getCatalog().layers(
+        db,
+        { limit, offset: pos.offset },
+        ctx.signal,
+        parent,
+      );
       if (result.status !== 'ready')
         return {
           ...base,

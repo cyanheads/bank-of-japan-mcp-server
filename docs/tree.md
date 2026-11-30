@@ -1,6 +1,6 @@
 # bank-of-japan-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 18:24:35
+Generated on: 2026-11-30 20:50:48
 
 ```text
 bank-of-japan-mcp-server/
@@ -135,6 +135,9 @@ bank-of-japan-mcp-server/
 │   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
+├── skills/
+│   └── bank-of-japan-guide/
+│       └── SKILL.md
 ├── src/
 │   ├── mcp-server/
 │   │   ├── prompts/
@@ -180,7 +183,8 @@ bank-of-japan-mcp-server/
 │   ├── integration/
 │   │   ├── boj-dataframe.test.ts
 │   │   ├── boj-discovery.test.ts
-│   │   └── boj-observations.test.ts
+│   │   ├── boj-observations.test.ts
+│   │   └── boj-staging.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── services/

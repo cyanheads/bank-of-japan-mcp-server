@@ -1,0 +1,38 @@
+---
+name: bank-of-japan-guide
+description: Use boj_* tools when researching published Bank of Japan statistics, Tankan actuals and forecasts, or realized overnight call rates. Resolve catalog and survey identifiers, check coverage before reporting gaps, and retrieve complete observation windows for analysis.
+license: Apache-2.0
+metadata:
+  author: "cyanheads"
+  version: "1.0"
+---
+
+## Scope
+
+Use this keyless server for BOJ Time-Series Data Search. For a Monetary Policy Meeting guideline or Japanese government bond yields, use the official sources linked by `boj_list_reference` under `coverage_gaps`.
+
+## Identifiers
+
+- Get database codes from `boj_list_reference` (`databases`) and series identifiers from `boj_search_series`. Copy `qualified_code` exactly, including its database prefix, apostrophe and any `@` in the code. Qualify a bare identifier using the returned choices when resolution is ambiguous.
+- For a branch, take the one-based `layer` path from the `layers` topic in the same database. Remove trailing zero placeholders. Use the parent path to browse immediate child headers, and use the branch path with a native frequency to retrieve its descendant series.
+- Get Tankan selector codes from `tankan_codes`, filtering by dimension. The codebook identifies individual selectors. `boj_get_tankan` checks the requested combinations against the CO catalog and returns each matched `qualified_code` and its decoded dimensions.
+
+## Gates
+
+- Before reporting an absent series, require `ready` for the relevant catalog. Retry `catalog_loading` with the same inputs. For `catalog_unavailable` or a `stale` entry, qualify any absence by the catalog's availability or vintage. An unscoped search excludes CO even when the omitted count is known. Search CO directly for Tankan and turn off `active_only` when looking for discontinued series.
+- Before reporting an observation gap, distinguish a confirmed unknown code, an unprocessed or deferred code, a resolved empty date window, a dated null and a numeric zero. A `collecting` response gives progress only. The catalog's recorded range can lag the export. Use completed window counts and exported observations for claims about the requested window.
+- Before comparing Tankan series, verify the same measure and survey dimensions. If a combination is unavailable, inspect its `availableFrequencies`, `discontinuedFrequencies` and `availableSeriesTypes`. An alternative type can measure something different, such as reporting-company counts instead of a yen level. An available series can still have an empty date window.
+
+## Core chain
+
+For known measures, start with a database-scoped search. Search words are literal, whitespace-separated and all must match. Try fewer terms or a short Japanese substring if a translation yields nothing. To browse the published classification, start at a database's root layers and walk into its child paths. Pass the chosen identifiers or branch to `boj_get_series_observations`. If a branch has no series at the selected frequency, check the returned `available_frequencies` before changing the path.
+
+Keep date bounds and reported periods in context with each series' native frequency. ISO date bounds are inclusive dates for daily and weekly series. For monthly and coarser series, an ISO date maps to its containing period. For FY and FH, the year begins in April, so January 2025 belongs to FY 2024 and FH `2024-H2`. Use the reference frequency topic to distinguish calendar and fiscal labels and to check the weekday of a weekly series. `W` matches all weekly variants.
+
+## Workflows
+
+- **Tankan actuals and forecasts.** The default selection is business-conditions DIs for large manufacturers and nonmanufacturers, with actual and forecast horizons. Check the horizon, size and series type on each returned series before comparing across groups or periods. In the Annual Projections codebook group, horizons `2`, `3`, `4` and `5` identify December, September, June and March forecast rounds respectively. Horizon and detail labels depend on the item group.
+- **Realized and basic rates.** In `boj_get_policy_rates`, keep the daily and monthly realized rates on their respective latest non-null dates. Report the basic discount and loan rate separately. For change history, use `changes` for effective changes and keep `baseline` as the first observed rate. The meeting guideline comes from policy statements.
+- **Complete observation windows.** The series limit counts roster members and the observation limit counts values per series. Within a roster page, the latest slice comes first and dates within a slice ascend. Resume `collecting` with its `cursor`. After `ready`, `next_cursor` reads earlier observations for the current roster page and `next_selection_cursor` advances to other series. Use the originating tool and keep the original selection, window and paging options. An expired cursor requires a fresh request.
+- **SQL.** Request staging for a full roster-page window. Take `staged.canvas_id` to `boj_dataframe_describe` for table names, columns, and recorded and staged ranges, then use `boj_dataframe_query` with a read-only DuckDB `SELECT`. To page a series manifest, use the cursor with the `table_name` that returned it. To stage further roster pages beside the first, pass the same canvas ID with `next_selection_cursor`. Tables expire with the canvas. Without a staging handle, use the inline continuation when available. Staged rows retain dated nulls even when the preview omits them.
+- **SQL pages.** Give result columns distinct aliases and use a top-level `ORDER BY` with tie-breakers that make row order deterministic. When unordered results overflow, rerun with that ordering or narrow the query. For continuation, preserve the SQL and limit and finish paging before adding or dropping tables on the canvas. If the canvas expires, stage the originating window again.

@@ -8,7 +8,13 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { stageBojWindow } from './boj-canvas.js';
-import type { CatalogPending, CatalogStaleness, SeriesMetadata } from './boj-catalog.js';
+import type {
+  CatalogPending,
+  CatalogStaleness,
+  SeriesMetadata,
+  TankanUnavailable,
+} from './boj-catalog.js';
+import { qualifiedCode } from './boj-catalog-model.js';
 import { dataCodePage, dataLayerPage } from './boj-client.js';
 import { BOJ_ATTRIBUTION } from './boj-databases.js';
 import {
@@ -36,6 +42,7 @@ export type ObservationInput = {
   series_limit?: number | undefined;
   limit?: number | undefined;
   cursor?: string | undefined;
+  stage?: boolean | undefined;
   canvas_id?: string | undefined;
 };
 
@@ -50,12 +57,7 @@ export type ObservationSelection = {
   unprocessed_codes?: string[];
   next_source_position?: number | undefined;
   available_frequencies?: string[];
-  unavailable?: {
-    industry: string;
-    size: string;
-    horizon: string;
-    availableFrequencies: string[];
-  }[];
+  unavailable?: TankanUnavailable[];
 };
 
 type Select = (
@@ -82,6 +84,12 @@ type Spool = {
   busy: boolean;
   staging?: Staging;
 };
+
+/** The series_limit default and cap of each observation tool. */
+export const SERIES_LIMITS = {
+  boj_get_series_observations: { default: 1, cap: 250 },
+  boj_get_tankan: { default: 4, cap: 25 },
+} as const;
 
 const retryMs = 30 * 60_000;
 const callBudgetMs = 35_000;
@@ -116,8 +124,11 @@ function makeCursor(data: Cursor) {
   return `${processId}.${payload}.${signature}`;
 }
 
-function invalidCursor(reason: 'cursor_mismatch' | 'cursor_expired') {
-  return validationError('The observation cursor is invalid for this traversal.', {
+function invalidCursor(
+  reason: 'cursor_mismatch' | 'cursor_expired',
+  message = 'The observation cursor is invalid for this traversal.',
+) {
+  return validationError(message, {
     reason,
     recovery: {
       hint: 'Repeat the original observation call without a cursor to start a new traversal.',
@@ -188,10 +199,6 @@ async function disposeWorkspace(storage: ObservationSpool, ctx: Context) {
   }
 }
 
-function qualified(db: string, code: string) {
-  return `${db}'${code}`;
-}
-
 async function collectPage(spool: Spool, request: ObservationRequest, signal: AbortSignal) {
   const { db, frequency, rows, startDate, endDate, position, branch, trimStart, trimEnd } = request;
   const partition = {
@@ -201,7 +208,7 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     ...(trimEnd && { trimEnd }),
   };
   const active = rows.filter(
-    ({ metadata }) => !spool.reportedMissing.has(qualified(db, metadata.code)),
+    ({ metadata }) => !spool.reportedMissing.has(qualifiedCode(db, metadata.code)),
   );
   if (!active.length) {
     spool.requests.shift();
@@ -239,7 +246,7 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     )
       throw error;
     const rejectedCode = error.data.code;
-    const code = qualified(db, rejectedCode);
+    const code = qualifiedCode(db, rejectedCode);
     if (spool.reconciled.has(code)) throw error;
     const refreshed = await getCatalog().resolveCodes([code], signal, { refresh: true });
     if (refreshed.status !== 'ready')
@@ -289,17 +296,23 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
   const seen = new Set(request.seen);
   const updates = [];
   for (const entry of page.series) {
-    const key = qualified(db, entry.code);
+    const key = qualifiedCode(db, entry.code);
     const series = spool.byCode.get(key);
     if (!series || seen.has(entry.code))
       throw serializationError('BOJ returned a duplicate or unexpected series.');
-    const expected = series.metadata.lastUpdate;
-    if (expected && expected !== entry.lastUpdate) throw invalidCursor('cursor_expired');
+    // The catalog revision is a floor; a series' first page sets the revision later pages repeat.
+    if (
+      series.revision === undefined
+        ? entry.lastUpdate !== '' && entry.lastUpdate < series.metadata.lastUpdate
+        : entry.lastUpdate !== series.revision
+    )
+      throw invalidCursor('cursor_expired', 'BOJ revised a series during this traversal.');
     seen.add(entry.code);
+    const { startPeriod, endPeriod } = series;
     const points = entry.observations.filter(
       ({ period }) =>
-        period >= series.first &&
-        period <= series.last &&
+        (!startPeriod || period >= startPeriod) &&
+        (!endPeriod || period <= endPeriod) &&
         (!trimStart || period >= trimStart) &&
         (!trimEnd || period <= trimEnd),
     );
@@ -324,8 +337,11 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     throw serializationError('BOJ omitted a requested series from its exact export.');
   signal.throwIfAborted();
   for (const { series, fragment, revision } of updates) {
-    if (revision && !series.metadata.lastUpdate) {
-      series.metadata = { ...series.metadata, lastUpdate: revision };
+    if (series.revision === undefined) {
+      series.revision = revision;
+      if (revision && revision !== series.metadata.lastUpdate) {
+        series.metadata = { ...series.metadata, lastUpdate: revision };
+      }
     }
     if (!fragment) continue;
     series.fragments.push(fragment);
@@ -357,7 +373,7 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
 
 /** Run the common observation pipeline for the regular and Tankan selectors. */
 export async function runBojObservations(
-  toolName: 'boj_get_series_observations' | 'boj_get_tankan',
+  toolName: keyof typeof SERIES_LIMITS,
   selector: unknown,
   input: ObservationInput,
   select: Select,
@@ -366,14 +382,16 @@ export async function runBojObservations(
   const start = input.start_date?.trim() || undefined;
   const end = input.end_date?.trim() || undefined;
   const canvasId = input.canvas_id?.trim() || undefined;
+  const stage = input.stage ?? false;
+  const explicitStaging = stage || canvasId !== undefined;
   // Validate each supplied bound before catalog I/O. The native planner validates ordering.
   dateWindow('D', start);
   dateWindow('D', undefined, end);
   const includeNulls = input.include_nulls ?? false;
-  const tankan = toolName === 'boj_get_tankan';
-  const requestedSeries = input.series_limit ?? (tankan ? 4 : 1);
+  const seriesLimits = SERIES_LIMITS[toolName];
+  const requestedSeries = input.series_limit ?? seriesLimits.default;
   const requestedLimit = input.limit ?? 25;
-  const seriesLimit = Math.min(requestedSeries, tankan ? 25 : 250);
+  const seriesLimit = Math.min(requestedSeries, seriesLimits.cap);
   const limit = Math.min(requestedLimit, 1000);
   const requestFingerprint = fingerprint([
     toolName,
@@ -384,6 +402,7 @@ export async function runBojObservations(
     includeNulls,
     seriesLimit,
     limit,
+    stage,
   ]);
   const base = {
     attribution: BOJ_ATTRIBUTION,
@@ -453,7 +472,9 @@ export async function runBojObservations(
         selection,
         offset,
         rows,
-        byCode: new Map(rows.map((row) => [qualified(row.metadata.db, row.metadata.code), row])),
+        byCode: new Map(
+          rows.map((row) => [qualifiedCode(row.metadata.db, row.metadata.code), row]),
+        ),
         reconciled: new Set(),
         reportedMissing: new Set(selection.not_found),
         requests: plan.requests,
@@ -514,7 +535,7 @@ export async function runBojObservations(
         spool.requests.flatMap((request) =>
           request.rows
             .filter(({ metadata }) => !request.seen.has(metadata.code))
-            .map(({ metadata }) => qualified(metadata.db, metadata.code)),
+            .map(({ metadata }) => qualifiedCode(metadata.db, metadata.code)),
         ),
       );
       return {
@@ -522,7 +543,7 @@ export async function runBojObservations(
         status: 'collecting' as const,
         pages_collected: spool.nextPage,
         series_collected: rows.filter(({ metadata }) => {
-          const code = qualified(metadata.db, metadata.code);
+          const code = qualifiedCode(metadata.db, metadata.code);
           return !reportedMissing.has(code) && !incomplete.has(code);
         }).length,
         cursor: makeCursor([1, 'collection', spool.id, 0]),
@@ -530,7 +551,7 @@ export async function runBojObservations(
     }
 
     const done = rows.filter(
-      ({ metadata }) => !reportedMissing.has(qualified(metadata.db, metadata.code)),
+      ({ metadata }) => !reportedMissing.has(qualifiedCode(metadata.db, metadata.code)),
     );
     const visible = (row: WindowSeries) => row.count - (includeNulls ? 0 : row.nullCount);
     const overflow = done.some((row) => visible(row) > (slice + 1) * limit);
@@ -547,13 +568,14 @@ export async function runBojObservations(
       const observations = await sliceSeries(row, slice * limit, limit, includeNulls, ctx.signal);
       series.push({
         ...row.metadata,
+        qualified_code: qualifiedCode(row.metadata.db, row.metadata.code),
         observations,
         window_count: row.count,
         null_count: row.nullCount,
         returned_count: observations.length,
       });
     }
-    if (!spool.staging && slice === 0 && (canvasId || overflow)) {
+    if (!spool.staging && slice === 0 && (explicitStaging || overflow)) {
       spool.staging = await stageBojWindow(
         {
           ...(canvasId && { canvasId }),
@@ -608,7 +630,7 @@ export async function runBojObservations(
       next_cursor: !staged && overflow ? makeCursor([1, 'inline', spool.id, slice + 1]) : null,
       ...(staged && { staged }),
       ...(spool.staging?.status === 'unavailable' &&
-        canvasId && { canvas_hint: spool.staging.hint }),
+        explicitStaging && { canvas_hint: spool.staging.hint }),
     };
     if (!complete.next_cursor && kind !== 'collection' && kind !== 'inline') {
       spools.delete(spool.id);

@@ -13,6 +13,7 @@ import { bojDataframeDescribe } from '@/mcp-server/tools/definitions/boj-datafra
 import { createBojDataframeDropTool } from '@/mcp-server/tools/definitions/boj-dataframe-drop.tool.js';
 import { bojDataframeQuery } from '@/mcp-server/tools/definitions/boj-dataframe-query.tool.js';
 import { type BojCanvasSeries, setBojCanvas, stageBojWindow } from '@/services/boj-canvas.js';
+import { encodeBojCanvasCursor } from '@/services/boj-canvas-cursor.js';
 import { expectToolError, resultPayload } from '../helpers/boj-fixtures.js';
 
 const tenant = { tenantId: 'dataframe-fixture' };
@@ -234,7 +235,7 @@ it('describes ordered column types and paginates a manifest containing an empty 
     await runToolContract(bojDataframeDescribe, { ...input, cursor }, { context: tenant }),
     bojDataframeDescribe.output.parse,
   );
-  expect(last.tables[0]?.series).toEqual([series[1]]);
+  expect(last.tables[0]?.series).toEqual([{ ...series[1], qualified_code: "FM08'EMPTY" }]);
   expect(last.tables[0]).not.toHaveProperty('next_cursor');
   expectToolError(
     await runToolContract(
@@ -254,6 +255,40 @@ it('describes ordered column types and paginates a manifest containing an empty 
     'missing_table',
     'boj_dataframe_describe',
   );
+});
+
+it('treats blank table names and cursors as omitted and trims a padded table name', async () => {
+  const { canvas_id, table_name } = await stage();
+  const describe = async (input: { table_name?: string; cursor?: string }) =>
+    resultPayload(
+      await runToolContract(
+        bojDataframeDescribe,
+        { canvas_id, limit: 1, ...input },
+        { context: tenant },
+      ),
+      bojDataframeDescribe.output.parse,
+    );
+  const listed = await describe({ table_name: ' ', cursor: '' });
+  expect(listed.tables.map((table) => table.table_name)).toEqual([table_name]);
+  expect(listed.tables[0]?.series).toEqual([{ ...series[0], qualified_code: "FM08'USD" }]);
+  expect((await describe({ table_name: ` ${table_name} ` })).tables[0]?.table_name).toBe(
+    table_name,
+  );
+  expect(
+    resultPayload(
+      await runToolContract(
+        bojDataframeQuery,
+        {
+          canvas_id,
+          sql: `SELECT period FROM ${table_name} ORDER BY period`,
+          limit: 1,
+          cursor: '',
+        },
+        { context: tenant },
+      ),
+      bojDataframeQuery.output.parse,
+    ),
+  ).toMatchObject({ rows: [{ period: '2026-01' }], has_more: true });
 });
 
 it('applies the manifest and SQL page caps to staged results', async () => {
@@ -283,7 +318,24 @@ it('applies the manifest and SQL page caps to staged results', async () => {
     bojDataframeDescribe.output.parse,
   );
   expect(last.tables[0]?.series.map(({ code }) => code)).toEqual(['EMPTY-98']);
+  expect(last.tables[0]?.series[0]?.qualified_code).toBe("FM08'EMPTY-98");
   expect(last.tables[0]).not.toHaveProperty('next_cursor');
+  const pastEnd = resultPayload(
+    await runToolContract(
+      bojDataframeDescribe,
+      {
+        ...input,
+        cursor: encodeBojCanvasCursor(
+          ['manifest', tenant.tenantId, canvas_id, table_name, 100],
+          102,
+        ),
+      },
+      { context: tenant },
+    ),
+    bojDataframeDescribe.output.parse,
+  );
+  expect(pastEnd.tables[0]?.series).toEqual([]);
+  expect(pastEnd.tables[0]).not.toHaveProperty('next_cursor');
 
   const sql = `SELECT period, i FROM ${table_name} CROSS JOIN range(334) AS r(i) ORDER BY period, i`;
   const query = { canvas_id, sql, limit: 1001 };

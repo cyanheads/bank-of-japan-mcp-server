@@ -6,9 +6,16 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { catalogRowSchema } from '@/services/boj-catalog-model.js';
 import { BOJ_DATABASES } from '@/services/boj-databases.js';
+import { wireFrequency } from '@/services/boj-period.js';
 export const seriesSchema = catalogRowSchema
   .extend({ publication: z.string().describe('Catalog publication timestamp from BOJ.') })
   .describe('Bilingual series metadata or layer header as published by BOJ.');
+export const qualifiedCodeSchema = z
+  .string()
+  .describe("Database-scoped DB'CODE identifier accepted by boj_get_series_observations.");
+export const qualifiedSeriesSchema = seriesSchema
+  .extend({ qualified_code: qualifiedCodeSchema })
+  .describe('Bilingual metadata and identifiers for one BOJ series.');
 export const staleSchema = z
   .array(
     z
@@ -69,8 +76,14 @@ export const FREQUENCY_CODES = [
   'W6',
   'D',
 ] as const;
+/** Map a BOJ wire label, such as MONTHLY or ANNUAL(MAR), to its native code and WEEKLY to W. */
+export function frequencyAlias<T>(value: T) {
+  if (typeof value !== 'string') return value;
+  const label = value.trim().toUpperCase();
+  return label === 'WEEKLY' ? 'W' : (wireFrequency(label) ?? label);
+}
 export function frequencyCode(value: string | undefined) {
-  const code = value?.trim().toUpperCase();
+  const code = frequencyAlias(value);
   if (!code) return;
   const selected = FREQUENCY_CODES.find((f) => f === code);
   if (!selected)

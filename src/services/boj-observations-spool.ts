@@ -16,6 +16,8 @@ export type WindowSeries = PlannedSeries & {
   fragments: Fragment[];
   count: number;
   nullCount: number;
+  /** LAST_UPDATE of the first export page that carried this series in the window. */
+  revision?: string;
 };
 
 type Fragment = {

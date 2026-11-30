@@ -4,6 +4,8 @@
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { normalizeQualifiedCode } from '@/services/boj-catalog.js';
+import { qualifiedCode } from '@/services/boj-catalog-model.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import {
   checkGeneration,
@@ -20,20 +22,22 @@ import {
   loadingFields,
   optionalText,
   pageNotice,
+  qualifiedSeriesSchema,
   readAnnotations,
-  seriesSchema,
   staleSchema,
 } from '../boj-schemas.js';
 
 export const bojSearchSeries = tool('boj_search_series', {
   description:
-    'Find BOJ series by code or English and Japanese keywords. Select database CO to search Tankan. Use returned codes with boj_get_series_observations.',
+    'Find BOJ series by code or English and Japanese keywords. Select database CO to search Tankan. Pass qualified_code to boj_get_series_observations.',
   annotations: readAnnotations,
   input: z.object({
-    query: optionalText('Code or literal search words; all words must match.'),
+    query: optionalText(
+      "Bare code, qualified DB'CODE identifier or literal search words. All words must match.",
+    ),
     db: optionalText('BOJ database code, such as FM08 for foreign exchange.'),
     frequency: optionalText(
-      'Native frequency code, such as M, Q or D. W includes all weekly series.',
+      'Native frequency code such as M, Q or D, or a BOJ label such as MONTHLY. W or WEEKLY includes all weekly series.',
     ),
     active_only: z.boolean().default(true).describe('Exclude series marked discontinued.'),
     limit: z.number().int().positive().default(25).describe('Series per page, capped at 100.'),
@@ -41,7 +45,7 @@ export const bojSearchSeries = tool('boj_search_series', {
   }),
   output: z.object({
     ...loadingFields,
-    series: z.array(seriesSchema).describe('Matching catalog series for this page.'),
+    series: z.array(qualifiedSeriesSchema).describe('Matching catalog series for this page.'),
     total: z.number().nullable().describe('Matching results before paging, or null while loading.'),
     has_more: z.boolean().describe('Another catalog page exists.'),
     next_cursor: z.string().nullable().describe('Cursor for the next page.'),
@@ -71,6 +75,13 @@ export const bojSearchSeries = tool('boj_search_series', {
       recovery: 'Choose a code from boj_list_reference with topic databases.',
     },
     {
+      reason: 'database_mismatch',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "A qualified DB'CODE query names a different database than db.",
+      recovery: 'Omit db or set it to the database named before the apostrophe.',
+    },
+    {
       reason: 'invalid_cursor',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -95,19 +106,20 @@ export const bojSearchSeries = tool('boj_search_series', {
   async handler(input, ctx) {
     const db = databaseCode(input.db),
       frequency = frequencyCode(input.frequency);
+    const query = input.query && (normalizeQualifiedCode(input.query) ?? input.query);
     const limit = Math.min(100, input.limit);
-    const selection = fingerprint([
-      'search',
-      input.query ?? '',
-      db,
-      frequency,
-      input.active_only,
-      limit,
-    ]);
-    const position = readPosition(input.cursor, selection);
+    const selectionKey = (term: string | undefined) =>
+      fingerprint(['search', term ?? '', db, frequency, input.active_only, limit]);
+    const selection = selectionKey(query);
+    // Older cursors hashed the original spelling of ASCII qualified identifiers.
+    const legacy =
+      input.cursor && input.query !== query && input.query?.includes("'")
+        ? selectionKey(input.query)
+        : undefined;
+    const position = readPosition(input.cursor, selection, legacy);
     const result = await getCatalog().search(
       {
-        ...(input.query && { query: input.query }),
+        ...(query && { query }),
         ...(db && { db }),
         ...(frequency && { frequency }),
         activeOnly: input.active_only,
@@ -149,7 +161,10 @@ export const bojSearchSeries = tool('boj_search_series', {
     return {
       ...base,
       status: result.status,
-      series: result.rows,
+      series: result.rows.map((row) => ({
+        ...row,
+        qualified_code: qualifiedCode(row.db, row.code),
+      })),
       total: result.total,
       has_more: cursor !== null,
       truncated: cursor !== null,

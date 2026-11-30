@@ -1,12 +1,17 @@
 <div align="center">
   <h1>@cyanheads/bank-of-japan-mcp-server</h1>
-  <p><b>Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.</b></p>
-  <div>7 Tools (+1 opt-in)</div>
+  <p><b>Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.</b>
+  <div>7 Tools (+1 opt-in) · 1 Skill</div>
+  </p>
 </div>
 
 <div align="center">
 
-[![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.1.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+
+</div>
+
+<div align="center">
 
 [![Install in Claude Desktop](https://img.shields.io/badge/Install_in-Claude_Desktop-D97757?style=for-the-badge&logo=anthropic&logoColor=white)](https://github.com/cyanheads/bank-of-japan-mcp-server/releases/latest/download/bank-of-japan-mcp-server.mcpb) [![Install in Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/en/install-mcp?name=bank-of-japan-mcp-server&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjeWFuaGVhZHMvYmFuay1vZi1qYXBhbi1tY3Atc2VydmVyIl19) [![Install in VS Code](https://img.shields.io/badge/VS_Code-Install_Server-0098FF?style=for-the-badge&logo=visualstudiocode&logoColor=white)](https://vscode.dev/redirect?url=vscode:mcp/install?%7B%22name%22%3A%22bank-of-japan-mcp-server%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40cyanheads%2Fbank-of-japan-mcp-server%22%5D%7D)
 
@@ -14,85 +19,117 @@
 
 </div>
 
+---
+
 ## Overview
 
-Search series metadata in English or Japanese across the Bank of Japan's 50 statistical databases. Retrieve observations in their published frequencies, filter Tankan surveys by industry and firm size, or look up realized overnight call rates and basic discount and loan rate changes. No API key required.
+Statistics from the Bank of Japan's Time-Series Data Search, across all 50 of its databases. Search series metadata in English or Japanese, pull observations at each series' published frequency, select Tankan survey series by industry and firm size, and read realized overnight call rates alongside the basic discount and loan rate. Large observation windows can be staged as DuckDB tables and queried with SQL. Runs as a stdio process or a local Streamable HTTP server, with no API key.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `boj_search_series` | Find series by text, code, database, or frequency |
-| `boj_get_series_observations` | Fetch observations by series code or database branch |
-| `boj_get_tankan` | Retrieve Tankan observations by survey dimension |
-| `boj_get_policy_rates` | Get realized call rates and basic discount and loan rate history |
-| `boj_list_reference` | Browse databases, layers, period formats, Tankan codes, rate codes, coverage, and attribution |
-| `boj_dataframe_describe` | Inspect staged tables, columns, and series metadata |
-| `boj_dataframe_query` | Run read-only SQL on staged tables |
-| `boj_dataframe_drop` | Delete one staged table. Opt-in via `BOJ_DATAFRAME_DROP_ENABLED=true` |
+| `boj_search_series` | Find series by code or English and Japanese keywords, filtered by database and frequency |
+| `boj_get_series_observations` | Fetch observations by series code or database branch, at each series' native frequency |
+| `boj_get_tankan` | Retrieve Tankan survey observations by item, industry, firm size, and horizon |
+| `boj_get_policy_rates` | Get realized overnight call rates and the basic discount and loan rate with its change history |
+| `boj_list_reference` | Browse databases, layer paths, period formats, Tankan codes, policy-rate series, coverage gaps, and attribution |
+| `boj_dataframe_describe` | List staged tables, their columns, and each series' recorded and staged ranges |
+| `boj_dataframe_query` | Run one read-only SQL `SELECT` over staged tables |
+| `boj_dataframe_drop` | Remove a staged table. Opt-in via `BOJ_DATAFRAME_DROP_ENABLED=true` |
 
 ## Capability reference
 
+The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog discovery, Tankan selections, and SQL across staged series. MCP clients can read it at `skill://bank-of-japan-guide/SKILL.md`.
+
 ### `boj_search_series` <sub>tool</sub>
 
-- Pass `query` (literal words or a series code), `db`, and/or `frequency`. Set `active_only: false` to include discontinued series. Page with `limit` (default 25, cap 100) and `next_cursor`.
-- Global result pages omit Tankan (`CO`) and report `excluded_co_matches` when available. Set `db: "CO"` for Tankan catalog matches.
-- A cold catalog may return `catalog_loading`. Repeat the query after loading progresses. A stale result identifies the databases served from older catalog data.
+- `query` matches a series code or requires every word to appear in the English or Japanese metadata; filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
+- Pass a returned `qualified_code`, such as `FM08'FXERD01`, directly to `boj_get_series_observations`. Both tools accept the typographic separators `’` and `＇` in qualified codes.
+- Unscoped searches leave out the Tankan database (`CO`) and report its matches in `excluded_co_matches`; set `db: "CO"` to search it, or use `boj_get_tankan`
+- On a cold catalog, a `db`-scoped search loads only that database, while an unscoped search returns `status: "catalog_loading"` with the `ready` and `missing` databases until they finish. `stale` lists databases answered from an older catalog generation
+
+---
 
 ### `boj_get_series_observations` <sub>tool</sub>
 
-- Pass `codes` using qualified IDs from search, for example `{"codes":["IR01'MADR1Z@D"],"start_date":"2024-01","limit":10}` for the basic discount and loan rate. Or pass a `branch` with `db`, `layer`, and `frequency` from the layer reference. A code request resolves up to 250 unique identifiers and reports additional ones in `unprocessed_codes`.
-- `start_date` and `end_date` are inclusive. Accepts calendar dates, months, quarters, halves, or years. Returned periods retain the series' native frequency and calendar convention.
-- `series_limit` counts series per roster page (default 1, cap 250). `limit` counts inline observations per series (default 25, cap 1,000). Use `include_nulls: true` for dated nulls inline.
-- If temporary observation storage reaches capacity, start without a cursor and narrow the date range or reduce `series_limit`. For contention with other active windows, retry after they expire.
-- On `collecting`, resend the original request with the returned `cursor`. When ready, `next_cursor` visits earlier observations on the same page and `next_selection_cursor` moves to the next roster page. Pass either as `cursor` with the original filters and limits. Restart the original call if its cursor expires or the source revision changes.
-- When a response includes `staged`, its table contains the complete roster-page window, including dated nulls. Carry the returned `canvas_id` to the next roster page to stage another table on the same canvas.
+- Exactly one of `codes` (bare or qualified `DB'CODE` identifiers; the first 250 unique are resolved and the rest returned in `unprocessed_codes`) or `branch` (`db`, `layer` path, and `frequency` from `boj_list_reference`). Codes the catalog lacks land in `not_found`; a bare code shared by several databases fails as `ambiguous_code` with its qualified candidates
+- `start_date` / `end_date` take `YYYY`, `YYYY-Hn`, `YYYY-Qn`, `YYYY-MM`, or `YYYY-MM-DD`, and periods come back in each series' native frequency and calendar convention. `series_limit` sets series per roster page (default 1, cap 250) and `limit` the newest observations returned per series (default 25, cap 1,000)
+- A long collection returns `status: "collecting"` and a `cursor` to resend with the same inputs. DuckDB automatically stages a finished roster page when it overflows the inline preview. Set `stage: true` to stage a smaller window for SQL. Pass the returned `staged.canvas_id` to add another table to that canvas.
+- Without DuckDB, use `next_cursor` to read earlier observations inline. Use `next_selection_cursor` to move to the next roster page.
+
+---
 
 ### `boj_get_tankan` <sub>tool</sub>
 
-- `{}` requests the business conditions DI for large manufacturers and nonmanufacturers, actual and forecast. Browse `tankan_codes` to select `item`, `industries`, `sizes`, `horizons`, `series_type`, `frequency`, `aggregation`, or `detail_item`.
-- Observation windows and continuations work as above, with `series_limit` default 4 and cap 25. The `unavailable` list reports unpublished combinations and their available frequencies.
+- `{}` returns the business conditions DI (item `601`) for large manufacturers and nonmanufacturers, actual and forecast. `item`, `industries`, `sizes`, `horizons`, `series_type`, `frequency`, `aggregation`, and `detail_item` take BOJ codes or the published labels from `boj_list_reference` topic `tankan_codes`
+- Same date window, cursors, and staging as `boj_get_series_observations`, with `series_limit` defaulting to 4 (cap 25); each series carries its decoded `dimensions`
+- Each `unavailable` combination lists available frequencies. Check `discontinuedFrequencies` for historical coverage and `availableSeriesTypes` for alternatives at the requested frequency. For example, the predicted USD/JPY survey rate uses series type `D` (Average). Set `include_discontinued: true` to include discontinued series.
+
+---
 
 ### `boj_get_policy_rates` <sub>tool</sub>
 
-- Returns the latest daily overnight call-rate average, high and low, the latest monthly average, and the latest basic discount and loan rate.
-- The basic rate's effective-date changes are derived from the published series and sorted newest first. Page through changes with `limit` (default 25, cap 100) and `next_cursor` passed as `cursor`.
+- The latest daily uncollateralized overnight call rate (average, high, low), the latest monthly average, and the latest basic discount and loan rate, each at its own latest date
+- Basic-rate changes newest first, with the first observed rate as `baseline`; up to 100 per page (default 25), continued with `next_cursor`. Reads BOJ directly, so it answers before the catalog has loaded
+
+---
 
 ### `boj_list_reference` <sub>tool</sub>
 
-- For example, call with `{"topic":"layers","db":"IR01"}` to browse the basic discount and loan rate database hierarchy. Use `topic: "tankan_codes"` with an optional `dimension` for the codebook.
-- Other topics are `databases`, `frequencies`, `policy_rates`, `coverage_gaps`, and `attribution`. Page with `limit` (default 25, cap 100) and `next_cursor` passed as `cursor`.
+- `topic`: `databases` (codes, names, categories, and per-database catalog status and counts), `layers` (requires `db`; the bilingual hierarchy headers a `branch` is built from), `frequencies`, `tankan_codes` (optional `dimension`), `policy_rates`, `coverage_gaps`, or `attribution`
+- To browse one level below a parent, pass its path, for example `{"topic":"layers","db":"PR01","layer":[1,1]}`. Omit `layer` to page all headers in source order.
+- Up to 100 entries per page (default 25), continued with `next_cursor`; `db` applies only to `layers` and `dimension` only to `tankan_codes`
+
+---
 
 ### `boj_dataframe_describe` <sub>tool</sub>
 
-- Pass `canvas_id` from a staged result. The response includes table schema, row count, expiration, and each series' recorded and staged date ranges.
-- Continue a table's series manifest with its `table_name`, cursor, and the same `limit` (default 25, cap 100).
+- `canvas_id` from a `staged` result, optionally narrowed to one `table_name`
+- Columns, row and series counts, expiry, and a manifest with each series' `qualified_code` and recorded and staged ranges. Manifests page at up to 100 entries (default 25), continued with the table's `next_cursor` and its `table_name`.
+
+---
 
 ### `boj_dataframe_query` <sub>tool</sub>
 
-- Pass `canvas_id` and a single read-only SELECT, optionally with CTEs. Use the names from `boj_dataframe_describe`. For stable paging, add an `ORDER BY` that uniquely orders the rows.
-- SQL is limited to 65,536 UTF-16 code units. The 30-second query deadline includes time waiting for the canvas. DuckDB may need to finish preparing a statement before it can honor cancellation.
-- `limit` defaults to 25 rows and caps at 1,000. Pass `next_cursor` as `cursor` with the same canvas, SQL, and limit.
+- `canvas_id` and one read-only `SELECT` (CTEs allowed), up to 65,536 UTF-16 code units, under a 30-second deadline that includes waiting for the canvas
+- Up to 1,000 rows per page (default 25). Paging needs a top-level `ORDER BY` with unique tie-breakers; an unordered result that overflows comes back `truncated` with a `hint` in place of `next_cursor`
+
+---
 
 ### `boj_dataframe_drop` <sub>tool</sub>
 
-- Pass `canvas_id` and `table_name` to remove a staged table. Requires DuckDB and `BOJ_DATAFRAME_DROP_ENABLED=true`.
+- `canvas_id` and `table_name`; returns `removed`
+- Not registered unless `BOJ_DATAFRAME_DROP_ENABLED=true`, and needs DuckDB
 
 ## Features
 
-- The catalog is cached locally and populated on demand. Start with a database-scoped search for a faster cold lookup. Allow roughly 1 GB of disk space for all 50 databases. Requests to BOJ are paced, so loading the full catalog takes time.
-- Native installs default to DuckDB for SQL. The portable Claude Desktop bundle uses inline observation continuation and a portable catalog cache.
-- For Japanese Government Bond yields, use the [Ministry of Finance's JGB yield series](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm). For announced policy targets, decisions, and meeting records, use the [BOJ Monetary Policy Meetings archive](https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm).
+Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): stdio and Streamable HTTP transports, pluggable auth (`none` / `jwt` / `oauth`), swappable storage (`in-memory`, `filesystem`, `Supabase`, `Cloudflare KV/R2/D1`), structured logging with optional OpenTelemetry tracing.
+
+BOJ-specific:
+
+- A local catalog of series metadata for all 50 databases, kept in SQLite (or a flat-file cache where no SQLite binding loads) and filled one database at a time on first use. Disk use grows with the databases loaded: a SQLite catalog holding FM01, FM08, and CO measured about 580 MB, most of it CO
+- One queue paces every BOJ request, catalog downloads included, at least 2 seconds apart, so loading the whole catalog cold takes a while
+- BOJ republishes its catalog at 09:00 JST (00:00 UTC). The HTTP server refreshes the local copy daily at 00:01 UTC, and a result answered from a copy older than the current BOJ day names those databases in `stale`
+- Native installs (npm, Docker) stage observation windows in DuckDB for SQL; the Claude Desktop `.mcpb` bundle runs with the canvas off and continues observations inline
+- BOJ's API carries no Japanese Government Bond yields and no announced policy target. `boj_list_reference` topic `coverage_gaps` points to the [Ministry of Finance JGB yield series](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm) and the [BOJ Monetary Policy Meetings archive](https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm)
+
+Agent-friendly output:
+
+- Provenance: every result carries BOJ's required `attribution`; series rows add their `lastUpdate` revision and catalog `publication` stamp, and observation results the `export_dates` of the BOJ exports they read
+- Exact counts and explicit gaps: `window_count`, `null_count`, and `returned_count` per series and per page; dated nulls stay in staged tables and come back inline with `include_nulls`; `not_found` holds only codes the catalog confirms absent
+- Disclosed caps: observation and dataframe results report requested and applied limits, and search, reference, and policy results add a notice when a page size is capped
+- Typed states: `status` (`ready`, `collecting`, `catalog_loading`, `catalog_unavailable`), with the collection `cursor`, inline `next_cursor`, and roster `next_selection_cursor` kept separate
 
 ## Getting started
 
-For Claude Code, using Node.js 24 or later:
+Add it to Claude Code:
 
 ```sh
 claude mcp add bank-of-japan-mcp-server -- npx -y @cyanheads/bank-of-japan-mcp-server
 ```
 
-For another stdio client, add this to its MCP config:
+For other clients, add this to the MCP config file:
 
 ```json
 {
@@ -105,76 +142,109 @@ For another stdio client, add this to its MCP config:
 }
 ```
 
-With Bun 1.4.4 or later, use `"command": "bunx"` and `"args": ["--bun", "@cyanheads/bank-of-japan-mcp-server"]`. Or download and open the `.mcpb` using the Claude Desktop badge above.
+No API key is needed; the package runs on Node.js 24 or later. Setting `BOJ_DATAFRAME_DROP_ENABLED=true` (`-e BOJ_DATAFRAME_DROP_ENABLED=true`, or an `env` entry) adds `boj_dataframe_drop`. For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `BOJ_CATALOG_DIR` | Writable directory for the persisted series catalog | `$XDG_CACHE_HOME/bank-of-japan-mcp-server` or `~/.cache/bank-of-japan-mcp-server` |
-| `BOJ_DATAFRAME_DROP_ENABLED` | Set `true` to expose the staged-table drop tool | `false` |
-| `CANVAS_PROVIDER_TYPE` | Canvas engine. Set `none` to disable SQL staging | `duckdb`, fixed to `none` in the Desktop bundle |
-| `MCP_TRANSPORT_TYPE` | `stdio` or `http` | `stdio` |
-| `MCP_HTTP_HOST` / `MCP_HTTP_PORT` / `MCP_HTTP_ENDPOINT_PATH` | Local HTTP address, port, and route | `127.0.0.1` / `3010` / `/mcp` |
-| `MCP_PUBLIC_URL` | Public origin for a TLS-terminating proxy | Unset |
-| `MCP_AUTH_MODE` | `none`, `jwt`, or `oauth` | `none` |
-| `MCP_LOG_LEVEL` | Minimum log level | `info` |
+| `BOJ_CATALOG_DIR` | Writable directory for the persisted series catalog. Use the same one for the server and `boj-catalog`. | `$XDG_CACHE_HOME/bank-of-japan-mcp-server`, else `~/.cache/bank-of-japan-mcp-server` |
+| `BOJ_DATAFRAME_DROP_ENABLED` | Set `true` to register `boj_dataframe_drop`. | `false` |
+| `CANVAS_PROVIDER_TYPE` | SQL staging engine. `none` turns staging off; observations then continue inline and the dataframe tools report `canvas_unavailable`. | `duckdb` (`none` in the `.mcpb` bundle) |
+| `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
+| `MCP_HTTP_PORT` | HTTP server port. | `3010` |
+| `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. | `auto` (`stateless` in the Docker image) |
+| `MCP_AUTH_MODE` | Authentication: `none`, `jwt`, or `oauth`. | `none` |
+| `MCP_LOG_LEVEL` | Log level (`debug`, `info`, `warning`, `error`, etc.). | `info` |
+| `LOGS_DIR` | Directory for log files (Node.js only). | `<app-root>/logs` |
+| `STORAGE_PROVIDER_TYPE` | Storage backend: `in-memory`, `filesystem`, `supabase`, `cloudflare-kv/r2/d1`. | `in-memory` |
+| `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
 
-See [`.env.example`](./.env.example) for framework overrides. Claude Code prompts for the two BOJ options when enabling the plugin. For the Codex plugin, set the BOJ variables in the environment that launches Codex.
+See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 
 ## Running the server
 
 ### Local development
 
+Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+
+- **Clone and install**:
+
+  ```sh
+  git clone https://github.com/cyanheads/bank-of-japan-mcp-server.git
+  cd bank-of-japan-mcp-server && bun install
+  ```
+
+- **Build and run the production version**:
+
+  ```sh
+  # One-time build
+  bun run rebuild
+
+  # Run the built server
+  bun run start:http
+  # or
+  bun run start:stdio
+  ```
+
+- **Run checks and tests**:
+  ```sh
+  bun run devcheck  # Lints, formats, type-checks, and more
+  bun run test      # Runs the test suite
+  ```
+
+### Catalog
+
+Each database's catalog downloads from BOJ the first time a call needs it. To load or check all 50 ahead of time, run the package's `boj-catalog` command with the same `BOJ_CATALOG_DIR` as the server:
+
 ```sh
-git clone https://github.com/cyanheads/bank-of-japan-mcp-server.git
-cd bank-of-japan-mcp-server
-bun install
-bun run rebuild
-bun run start:http
+npx -y -p @cyanheads/bank-of-japan-mcp-server boj-catalog init     # load missing or out-of-date databases
+npx -y -p @cyanheads/bank-of-japan-mcp-server boj-catalog refresh  # reload every database
+npx -y -p @cyanheads/bank-of-japan-mcp-server boj-catalog verify   # exit non-zero if any database is missing
 ```
 
-Connect your client to `http://localhost:3010/mcp`, or use `bun run start:stdio`. To preload the catalog, use its CLI after installing the npm package globally:
-
-```sh
-npm install -g @cyanheads/bank-of-japan-mcp-server
-boj-catalog init
-boj-catalog verify
-boj-catalog refresh
-```
-
-`init` loads missing or stale databases, `verify` checks coverage on disk, and `refresh` forces a reload. Use the same `BOJ_CATALOG_DIR` as the server. From a source build, use `bun run mirror:init`, `bun run mirror:verify`, and `bun run mirror:refresh`. The HTTP server schedules a refresh for 00:01 UTC each day.
+From a source build, `bun run mirror:init`, `bun run mirror:refresh`, and `bun run mirror:verify` do the same.
 
 ### Docker
 
 ```sh
-docker run --rm -p 127.0.0.1:3010:3010 \
-  -v boj-catalog:/usr/src/app/.mirror \
-  ghcr.io/cyanheads/bank-of-japan-mcp-server:latest
+docker run --rm -p 127.0.0.1:3010:3010 -v boj-catalog:/usr/src/app/.mirror ghcr.io/cyanheads/bank-of-japan-mcp-server:latest
 ```
 
-The image runs HTTP on port 3010 and persists the catalog in the mounted volume. To run it over stdio, use `docker run -i --rm -e MCP_TRANSPORT_TYPE=stdio` followed by the image name.
+The image defaults to HTTP transport and stateless session mode, logs to `/var/log/bank-of-japan-mcp-server`, and keeps its catalog in `/usr/src/app/.mirror`, which the volume above persists across restarts. To run it over stdio from an MCP client, use `"command": "docker"` with `"args": ["run", "-i", "--rm", "-e", "MCP_TRANSPORT_TYPE=stdio", "-v", "boj-catalog:/usr/src/app/.mirror", "ghcr.io/cyanheads/bank-of-japan-mcp-server:latest"]`. To build locally, `docker build -t bank-of-japan-mcp-server .`; OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them.
 
 ## Project structure
 
-| Path | Purpose |
+| Directory | Purpose |
 |:---|:---|
-| `src/index.ts` | Server registration, canvas setup, HTTP catalog refresh, and shutdown |
-| `src/catalog-cli.ts` | Catalog initialization, refresh, and verification |
-| `src/mcp-server/tools/definitions/` | MCP tool input, output, and error contracts |
-| `src/services/` | BOJ transport, catalog backends, observation traversal, rate and Tankan lookups, and canvas |
-| `tests/` | Unit and integration tests |
+| `src/index.ts` | `createApp()` entry point: tool registration, canvas setup, the daily HTTP catalog refresh, and shutdown. |
+| `src/catalog-cli.ts` | The `boj-catalog` command: `init`, `refresh`, and `verify`. |
+| `src/mcp-server/tools` | Tool definitions (`definitions/*.tool.ts`) and the catalog and observation schemas they share. |
+| `src/services` | Paced BOJ client, SQLite and flat-file catalogs, observation collection, Tankan codebook, policy-rate history, and DuckDB staging. |
+| `tests/` | Unit and fixture-backed integration tests. |
 
 ## Development guide
 
-See [developer rules](./AGENTS.md), the [design notes](./docs/design.md), and the [repository tree](./docs/tree.md).
+See [`CLAUDE.md`](./CLAUDE.md) for development guidelines and architectural rules, and [`docs/design.md`](./docs/design.md) for the design notes. The short version:
+
+- Handlers throw, framework catches — no `try/catch` in tool logic
+- Use `ctx.log` for logging, `ctx.state` for storage
+- Register new tools in the `createApp()` `tools` array in `src/index.ts`
+- Wrap external API calls: validate raw → normalize to domain type → return output schema; never fabricate missing fields
 
 ## Contributing
 
-Run `bun run devcheck` and `bun run test` before submitting changes.
+Issues are welcome. Run checks and tests before submitting:
 
-## License and data attribution
+```sh
+bun run devcheck
+bun run test
+```
 
-The server code is licensed under [Apache 2.0](./LICENSE). The Bank of Japan's terms govern reuse of its data. The site notice requires source credit when copying data and prior permission for commercial reproduction, designated materials, and images. See the [Time-Series Data Search site notice](https://www.stat-search.boj.or.jp/info/notice_en.html), [API notice](https://www.stat-search.boj.or.jp/info/api_notice_en.pdf), [API manual](https://www.stat-search.boj.or.jp/info/api_manual_en.pdf), and [Tankan codebook](https://www.stat-search.boj.or.jp/info/tankan_code_en.html).
+## License
+
+This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
+
+The Bank of Japan's terms govern reuse of its data. Its site notice requires source credit when copying data, and prior permission for commercial reproduction, designated materials, and images. See the [Time-Series Data Search site notice](https://www.stat-search.boj.or.jp/info/notice_en.html), [API notice](https://www.stat-search.boj.or.jp/info/api_notice_en.pdf), [API manual](https://www.stat-search.boj.or.jp/info/api_manual_en.pdf), and [Tankan codebook](https://www.stat-search.boj.or.jp/info/tankan_code_en.html).
 
 > This service uses the API provided by the "Bank of Japan Time-Series Data Search." The Bank of Japan does not guarantee the content of the service.

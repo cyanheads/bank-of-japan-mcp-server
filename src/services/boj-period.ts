@@ -23,9 +23,14 @@ export type BranchFrequency = NativeFrequency | 'W';
 
 const byWireFrequency = new Map<string, NativeFrequency>(Object.entries(frequencies));
 
+/** Look up the native code for an exact upstream frequency label, such as ANNUAL(MAR). */
+export function wireFrequency(raw: string): NativeFrequency | undefined {
+  return byWireFrequency.get(raw.trim().toUpperCase());
+}
+
 /** Convert an exact upstream frequency label to its native request identity. */
 export function parseFrequency(raw: string): NativeFrequency {
-  const frequency = byWireFrequency.get(raw.trim().toUpperCase());
+  const frequency = wireFrequency(raw);
   if (!frequency) throw new RangeError(`Unknown BOJ frequency: ${raw}`);
   return frequency;
 }
@@ -63,12 +68,14 @@ export function parsePeriod(raw: string | number, frequency: NativeFrequency): s
 
 function bound(value: string, frequency: BranchFrequency, end: boolean) {
   const match = /^(\d{4})(?:-(?:(\d{2})(?:-(\d{2}))?|Q([1-4])|H([1-2])))?$/.exec(value);
-  const year = Number(match?.[1]);
-  if (!match || year < 1850 || year > 2050) {
-    throw validationError(
-      `Invalid BOJ date bound ${value}. Use a date or period between 1850 and 2050.`,
-      { reason: 'invalid_period' },
-    );
+  if (!match) {
+    throw validationError(`Invalid BOJ date bound ${value}.`, { reason: 'invalid_period' });
+  }
+  const year = Number(match[1]);
+  if (year < 1850 || year > 2050) {
+    throw validationError(`BOJ date bound ${value} is outside the supported years 1850 to 2050.`, {
+      reason: 'invalid_period',
+    });
   }
   const [, , monthText, dayText, quarter, half] = match;
   const fiscal = frequency === 'FY' || frequency === 'FH';

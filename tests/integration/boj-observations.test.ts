@@ -12,6 +12,7 @@ import { bojDataframeDescribe } from '@/mcp-server/tools/definitions/boj-datafra
 import { bojDataframeQuery } from '@/mcp-server/tools/definitions/boj-dataframe-query.tool.js';
 import { bojGetSeriesObservations } from '@/mcp-server/tools/definitions/boj-get-series-observations.tool.js';
 import { bojGetTankan } from '@/mcp-server/tools/definitions/boj-get-tankan.tool.js';
+import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
 import { setBojCanvas } from '@/services/boj-canvas.js';
 import { closeObservationSpools, runBojObservations } from '@/services/boj-observations.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
@@ -138,6 +139,54 @@ it('returns empty windows without creating observation scratch directories', asy
   expect(result).toMatchObject({ status: 'ready', series: [], not_found: ["FM08'ABSENT"] });
   expect(filesystem.mkdtemp).not.toHaveBeenCalled();
   expect(filesystem.open).not.toHaveBeenCalled();
+});
+
+it('retrieves observations using the qualified identifier from search and only its catalog', async () => {
+  catalogs.set('FM08', [metadataRow('FXERD01')]);
+  respond = (url) => dataResponse(url, [dataRow('FXERD01', 'MONTHLY', [202601], [156])]);
+  const match = resultPayload(
+    await runToolContract(bojSearchSeries, { query: "FM08'FXERD01" }, contract),
+    bojSearchSeries.output.parse,
+  ).series[0];
+  expect(match).toMatchObject({ db: 'FM08', code: 'FXERD01', qualified_code: "FM08'FXERD01" });
+  if (!match?.qualified_code) throw new Error('Expected a qualified series identifier.');
+  expect(await observe({ codes: [match.qualified_code] })).toMatchObject({
+    series: [{ qualified_code: "FM08'FXERD01", observations: [{ date: '2026-01', value: 156 }] }],
+  });
+  expect(
+    vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).searchParams.get('db')),
+  ).toEqual(['FM08', 'FM08']);
+});
+
+it('shares scoped observation cursors and deduplicates before applying the code cap', async () => {
+  catalogs.set('FM08', [metadataRow('ONE'), metadataRow('TWO')]);
+  respond = (url) =>
+    dataResponse(
+      url,
+      (url.searchParams.get('code') ?? '')
+        .split(',')
+        .map((code) => dataRow(code, 'MONTHLY', [202601], [1])),
+    );
+  const duplicates = Array.from({ length: 249 }, (_, i) => `FM08'ABSENT-${i}`);
+  const first = await observe({
+    codes: ["FM08'ONE", 'fm08’one', 'FM08＇ONE', "FM08'TWO", ...duplicates],
+    series_limit: 1,
+  });
+  expect(first).toMatchObject({
+    series: [{ db: 'FM08', code: 'ONE' }],
+    series_total: 2,
+    unprocessed_codes: ["FM08'ABSENT-248"],
+  });
+  expect(
+    await observe({
+      codes: ['fm08＇one', 'FM08’Two', ...duplicates],
+      series_limit: 1,
+      cursor: first.next_selection_cursor ?? '',
+    }),
+  ).toMatchObject({
+    series: [{ db: 'FM08', code: 'TWO' }],
+    next_selection_cursor: null,
+  });
 });
 
 it('reserves admission before selection and releases it when selection is cancelled', async () => {
@@ -606,6 +655,9 @@ it('splits a roster into safe layer requests and resumes at the exact BOJ row po
     window_count: 0,
     available_frequencies: ['M'],
   });
+  expect(
+    await observe({ branch: { db: 'FM08', layer: [1], frequency: 'annual(mar)' } }),
+  ).toMatchObject({ series: [], available_frequencies: ['M'] });
   expectToolError(
     await runToolContract(
       bojGetSeriesObservations,
@@ -676,6 +728,100 @@ it('invalidates a resumed window when the incoming series revision differs', asy
   );
 });
 
+it('adopts export revisions newer than a stale catalog across collection pages', async () => {
+  const stale = { LAST_UPDATE: 20261127 };
+  catalogs.set('FM08', [metadataRow('AHEAD1', stale), metadataRow('AHEAD2', stale)]);
+  respond = (url) => {
+    if (url.searchParams.has('startPosition'))
+      return dataResponse(url, [dataRow('AHEAD2', 'MONTHLY', [202610], [2])]);
+    clock += 8_000;
+    return dataResponse(url, [dataRow('AHEAD1', 'MONTHLY', [202610], [1])], { NEXTPOSITION: 2 });
+  };
+  const input = { codes: ["FM08'AHEAD1", "FM08'AHEAD2"], series_limit: 2 };
+  const pending = await observe(input);
+  expect(pending).toMatchObject({ status: 'collecting', series_collected: 1 });
+  expect(await observe({ ...input, cursor: pending.cursor ?? '' })).toMatchObject({
+    status: 'ready',
+    series: [
+      { code: 'AHEAD1', lastUpdate: '20261130', observations: [{ date: '2026-10', value: 1 }] },
+      { code: 'AHEAD2', lastUpdate: '20261130', observations: [{ date: '2026-10', value: 2 }] },
+    ],
+  });
+});
+
+it('keeps exported periods past a stale recorded end and requests windows beyond it', async () => {
+  catalogs.set('FM08', [metadataRow('LONGER')]);
+  respond = (url) => dataResponse(url, [dataRow('LONGER', 'MONTHLY', [202610, 202611], [1, 2])]);
+  expect(await observe({ codes: ["FM08'LONGER"] })).toMatchObject({
+    window_count: 2,
+    series: [
+      {
+        end: '202610',
+        observations: [
+          { date: '2026-10', value: 1 },
+          { date: '2026-11', value: 2 },
+        ],
+      },
+    ],
+  });
+  expect(await observe({ codes: ["FM08'LONGER"], start_date: '2026-11' })).toMatchObject({
+    window_count: 1,
+    series: [{ observations: [{ date: '2026-11', value: 2 }] }],
+  });
+  expect(requests.map((url) => url.searchParams.get('startDate'))).toEqual([null, '202611']);
+});
+
+it('restarts when one series reports a different revision in a later date partition', async () => {
+  catalogs.set('FM08', [
+    metadataRow('SPLIT', {
+      FREQUENCY: 'DAILY',
+      LAST_UPDATE: 20261127,
+      START_OF_THE_TIME_SERIES: 18500101,
+      END_OF_THE_TIME_SERIES: 20261231,
+    }),
+  ]);
+  respond = (url) => {
+    if (url.searchParams.get('endDate') === '194912') {
+      clock += 8_000;
+      return dataResponse(url, [dataRow('SPLIT', 'DAILY', [19491231], [1])]);
+    }
+    return dataResponse(url, [], {
+      RESULTSET: [{ ...dataRow('SPLIT', 'DAILY', [19500101], [2]), LAST_UPDATE: 20261201 }],
+    });
+  };
+  const input = { codes: ["FM08'SPLIT"], start_date: '1850', end_date: '2026' };
+  const pending = await observe(input);
+  expect(pending).toMatchObject({ status: 'collecting', pages_collected: 1 });
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { ...input, cursor: pending.cursor ?? '' },
+      contract,
+    ),
+    'cursor_expired',
+    'without a cursor',
+  );
+});
+
+it('advertises read-only staging tools with their own series_limit default and canvas_id use', () => {
+  for (const definition of [bojGetSeriesObservations, bojGetTankan]) {
+    expect(definition.annotations).toEqual({
+      readOnlyHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    });
+  }
+  const series = bojGetSeriesObservations.input.shape;
+  const survey = bojGetTankan.input.shape;
+  expect(series.series_limit.description).toBe(
+    'Series per roster page. Defaults to 1 with a cap of 250.',
+  );
+  expect(survey.series_limit.description).toBe(
+    'Series per roster page. Defaults to 4 with a cap of 25.',
+  );
+  expect(series.canvas_id.description).toContain('even when it fits inline');
+});
+
 it('rejects invalid selectors and impossible dates before touching upstream', async () => {
   const cases: [ObservationCall, number][] = [
     [{}, -32602],
@@ -690,6 +836,13 @@ it('rejects invalid selectors and impossible dates before touching upstream', as
       structuredContent: { error: { code } },
       content: [{ type: 'text', text: expect.any(String) }],
     });
+  }
+  for (const code of ["XX99'ONE", 'XX99’ONE', 'XX99＇ONE']) {
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, { codes: [code] }, contract),
+      'invalid_database',
+      'boj_list_reference',
+    );
   }
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -824,6 +977,134 @@ it('resolves all four Tankan headlines and distinguishes levels from reporting-c
       "CO'TK99F2000601GCQ11000",
     ],
   });
+});
+
+it('guides an empty Tankan selection to exact discontinued quarterly data', async () => {
+  const old = 'TK99F1140601GCQ01000';
+  catalogs.set('CO', [
+    metadataRow(old, {
+      FREQUENCY: 'QUARTERLY',
+      NAME_OF_TIME_SERIES: '(Discontinued) Business Conditions',
+      START_OF_THE_TIME_SERIES: 200901,
+      END_OF_THE_TIME_SERIES: 200904,
+    }),
+    metadataRow('TK99F1000601BCQ01000', {
+      FREQUENCY: 'QUARTERLY',
+      START_OF_THE_TIME_SERIES: 202601,
+      END_OF_THE_TIME_SERIES: 202604,
+    }),
+  ]);
+  respond = (url) => dataResponse(url, [dataRow(old, 'QUARTERLY', [200901], [4])]);
+  const input = { industries: ['1140'], horizons: ['0'] };
+  expect(await tankan(input)).toMatchObject({
+    status: 'ready',
+    series: [],
+    unavailable: [
+      {
+        industry: '1140',
+        size: '1',
+        horizon: '0',
+        availableFrequencies: [],
+        discontinuedFrequencies: ['Q'],
+        availableSeriesTypes: [],
+      },
+    ],
+    hint: expect.stringContaining('include_discontinued'),
+  });
+  expect(requests).toHaveLength(0);
+  expect(await tankan({ ...input, industries: ['1140', '1000'] })).toMatchObject({
+    series: [],
+    unavailable: [
+      { industry: '1140', discontinuedFrequencies: ['Q'], availableSeriesTypes: [] },
+      { industry: '1000', discontinuedFrequencies: [], availableSeriesTypes: ['B'] },
+    ],
+    hint: expect.stringMatching(
+      /each unavailable combination.*include_discontinued.*availableSeriesTypes/,
+    ),
+  });
+  expect(await tankan({ ...input, include_discontinued: true })).toMatchObject({
+    series: [{ code: old, observations: [{ date: '2009-Q1', value: 4 }] }],
+    unavailable: [],
+  });
+});
+
+it('reports only same-frequency Tankan alternatives compatible with the other selectors', async () => {
+  const codes = ['TK99F1000118DFY01000', 'TK99F1000118DFY11000'];
+  const annual = {
+    FREQUENCY: 'ANNUAL(MAR)',
+    START_OF_THE_TIME_SERIES: 2024,
+    END_OF_THE_TIME_SERIES: 2025,
+  };
+  catalogs.set('CO', [
+    ...codes.map((code) => metadataRow(code, annual)),
+    metadataRow('TK99F1000118BCQ01000', {
+      FREQUENCY: 'QUARTERLY',
+      START_OF_THE_TIME_SERIES: 202401,
+      END_OF_THE_TIME_SERIES: 202504,
+    }),
+    metadataRow('TK99F1000118BFY01000', { ...annual, NAME_OF_TIME_SERIES: '(Discontinued) Count' }),
+    metadataRow('TK99F1000118CFY01210', annual),
+    metadataRow('TK99S1000118CFY01000', annual),
+  ]);
+  respond = (url) =>
+    dataResponse(
+      url,
+      codes
+        .filter((code) => url.searchParams.get('code')?.split(',').includes(code))
+        .map((code) => dataRow(code, 'ANNUAL(MAR)', [2024], [4])),
+    );
+  const input = {
+    item: '118',
+    industries: ['1000'],
+    sizes: ['1'],
+    frequency: 'FY',
+    series_type: 'A',
+    horizons: ['0', '1'],
+  };
+  expect(await tankan(input)).toMatchObject({
+    series: [],
+    unavailable: ['0', '1'].map((horizon) => ({
+      industry: '1000',
+      size: '1',
+      horizon,
+      availableFrequencies: [],
+      discontinuedFrequencies: [],
+      availableSeriesTypes: ['D'],
+    })),
+    hint: expect.stringMatching(/series_type.*D/),
+  });
+  expect(
+    (await tankan({ ...input, include_discontinued: true })).unavailable?.map(
+      ({ availableSeriesTypes }) => availableSeriesTypes,
+    ),
+  ).toEqual([['B', 'D'], ['D']]);
+  expect(await tankan({ ...input, series_type: 'D' })).toMatchObject({
+    series: codes.map((code) => ({ code })),
+    unavailable: [],
+  });
+  const mixed = { ...input, series_type: 'D', sizes: ['1', '2'], series_limit: 1 };
+  const first = await tankan(mixed);
+  expect(first).toMatchObject({
+    series: [{ code: codes[0] }],
+    next_selection_cursor: expect.any(String),
+    unavailable: [
+      { size: '2', horizon: '0', discontinuedFrequencies: [], availableSeriesTypes: [] },
+      { size: '2', horizon: '1', discontinuedFrequencies: [], availableSeriesTypes: [] },
+    ],
+  });
+  expect(first).not.toHaveProperty('hint');
+  expect(await tankan({ ...mixed, cursor: first.next_selection_cursor })).toMatchObject({
+    series: [{ code: codes[1] }],
+    next_selection_cursor: null,
+    unavailable: first.unavailable,
+  });
+  const noMatch = await tankan({ ...input, industries: ['2000'] });
+  expect(noMatch.unavailable?.[0]).toMatchObject({
+    availableFrequencies: [],
+    discontinuedFrequencies: [],
+    availableSeriesTypes: [],
+  });
+  expect(noMatch).not.toHaveProperty('hint');
 });
 
 function maximumWindow() {
@@ -972,6 +1253,7 @@ it('stages all 250,000 unique rows and preserves their values and provenance acr
     {
       db: 'FM08',
       code: 'LARGE-000',
+      qualified_code: "FM08'LARGE-000",
       name: 'Synthetic exchange rate',
       unit: 'Yen',
       frequency: 'D',

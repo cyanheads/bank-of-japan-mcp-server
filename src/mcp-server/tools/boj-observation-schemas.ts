@@ -1,57 +1,72 @@
 /** Shared observation request and result schemas for series retrieval and Tankan. */
 import { z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
-import { attributionSchema, optionalText, seriesSchema, staleSchema } from './boj-schemas.js';
+import { SERIES_LIMITS } from '@/services/boj-observations.js';
+import {
+  attributionSchema,
+  optionalText,
+  qualifiedSeriesSchema,
+  staleSchema,
+} from './boj-schemas.js';
 
-/** Common date, count, continuation and staging options. */
-export const observationFields = {
-  start_date: optionalText(
-    'Inclusive start in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Defaults to the recorded start.',
-  ),
-  end_date: optionalText(
-    'Inclusive end in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Defaults to the recorded end.',
-  ),
-  include_nulls: z
-    .boolean()
-    .optional()
-    .describe(
-      'Include dated null values in the inline results. Defaults to false. Counts and staged windows retain dated nulls.',
+/** Common date, count, continuation and staging options, stating the tool's own series_limit. */
+export function observationFields(toolName: keyof typeof SERIES_LIMITS) {
+  const series = SERIES_LIMITS[toolName];
+  return {
+    start_date: optionalText(
+      'Inclusive start in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Defaults to the first published period.',
     ),
-  series_limit: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe(
-      'Series per roster page. The series tool defaults to 1 with a cap of 250. The Tankan tool defaults to 4 with a cap of 25.',
+    end_date: optionalText(
+      'Inclusive end in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Defaults to the latest published period.',
     ),
-  limit: z
-    .number()
-    .int()
-    .positive()
-    .optional()
-    .describe(
-      'Observations per series per inline slice, newest slice first. Defaults to 25 with a cap of 1,000.',
+    include_nulls: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include dated null values in the inline results. Defaults to false. Counts and staged windows retain dated nulls.',
+      ),
+    series_limit: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        `Series per roster page. Defaults to ${series.default} with a cap of ${series.cap}.`,
+      ),
+    limit: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Observations per series per inline slice, newest slice first. Defaults to 25 with a cap of 1,000.',
+      ),
+    cursor: optionalText(
+      'Collection, inline, or roster cursor from this tool. Keep the same selection, dates, null policy, applied limits, and stage setting.',
     ),
-  cursor: optionalText(
-    'Collection, inline, or roster cursor from this tool. Keep the same selection, dates, null policy, and applied limits.',
-  ),
-  canvas_id: z
-    .preprocess(
-      (value) => (typeof value === 'string' ? value.trim() || undefined : value),
-      CanvasIdSchema.optional(),
-    )
-    .describe(
-      'Optional canvas ID returned from a prior call. Pass it to the next roster page to stage an additional table on the canvas.',
-    ),
-};
+    stage: z
+      .boolean()
+      .optional()
+      .describe(
+        'Stage the complete roster page on a SQL canvas even when it fits inline. Defaults to false. The inline preview still follows limit and include_nulls.',
+      ),
+    canvas_id: z
+      .preprocess(
+        (value) => (typeof value === 'string' ? value.trim() || undefined : value),
+        CanvasIdSchema.optional(),
+      )
+      .describe(
+        'Canvas ID from a prior call. Stages this roster page as a new table on that canvas, even when it fits inline.',
+      ),
+  };
+}
 
 const count = (description: string) => z.number().int().nonnegative().describe(description);
 const strings = (description: string) =>
   z.array(z.string().describe('Source identifier or value.')).optional().describe(description);
 
 /** A native-series slice with its original catalog metadata and exact window counts. */
-export const observationSeries = seriesSchema
+export const observationSeries = qualifiedSeriesSchema
   .extend({
     observations: z
       .array(
@@ -169,8 +184,16 @@ export const observationOutput = z.object({
           availableFrequencies: z
             .array(z.string().describe('Native frequency.'))
             .describe('Frequencies available with the other dimensions held fixed.'),
+          discontinuedFrequencies: z
+            .array(z.string().describe('Native frequency.'))
+            .describe('Frequencies where the requested series type exists only as discontinued.'),
+          availableSeriesTypes: z
+            .array(z.string().describe('Tankan series type code.'))
+            .describe(
+              'Alternative types at the requested frequency under the discontinued policy.',
+            ),
         })
-        .describe('Unpublished Tankan combination at the requested frequency.'),
+        .describe('Unavailable Tankan combination at the requested frequency.'),
     )
     .optional()
     .describe('Requested Tankan combinations absent at the selected frequency.'),

@@ -10,6 +10,7 @@ import { withBojCanvas } from '@/services/boj-canvas.js';
 import { decodeBojCanvasCursor, encodeBojCanvasCursor } from '@/services/boj-canvas-cursor.js';
 import { analyzeBojCanvasSql } from '@/services/boj-canvas-sql.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
+import { optionalText } from '../boj-schemas.js';
 
 const maxSqlLength = 65_536;
 const queryTimeoutMs = 30_000;
@@ -31,7 +32,7 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
       .positive()
       .default(25)
       .describe('Result rows per page, capped at 1,000.'),
-    cursor: z.string().optional().describe('Continuation from the same canvas, SQL, and limit.'),
+    cursor: optionalText('Continuation from the same canvas, SQL, and limit.'),
   }),
   output: z.object({
     columns: z

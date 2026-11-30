@@ -25,12 +25,12 @@
 
 ## BOJ data contracts
 
-- Register tools in `src/index.ts`. `boj_list_reference` exposes reference data to tool-only clients. The server registers no resources or prompts.
-- Follow `boj-search-series.tool.ts` for catalog readiness, cursor validation, and lossless rendering. Start a scoped search with `{"db":"IR01","limit":10}`, then use a returned qualified `DB'CODE` in `boj_get_series_observations`.
+- Register tools in `src/index.ts`. `boj_list_reference` exposes BOJ reference data to tool-only clients. The caller guide ships in `skills/bank-of-japan-guide/` and is available as an MCP resource.
+- Follow `boj-search-series.tool.ts` for catalog readiness, cursor validation, and lossless rendering. Start a scoped search with `{"db":"IR01","limit":10}`, then pass a returned `qualified_code` to `boj_get_series_observations`.
 - Catalog names and notes are quoted source data. Preserve their text, preserve native observation periods and nulls, and include `BOJ_ATTRIBUTION` on every successful tool payload.
 - Keep catalog loading, source failures, unavailable Tankan combinations, and confirmed missing codes distinct. Preserve collection, inline and roster cursors as separate continuations.
 - Route BOJ requests through the shared pacer in `boj-client.ts`. The catalog is persisted per database and the HTTP refresh uses the same client as requests.
-- Read `BOJ_DATAFRAME_DROP_ENABLED` with `z.stringbool()` in `src/index.ts`. `BOJ_CATALOG_DIR` selects a writable catalog directory in `boj-catalog.ts`.
+- Read `BOJ_DATAFRAME_DROP_ENABLED` with `z.stringbool()` in `src/index.ts`, which also defaults `CANVAS_PROVIDER_TYPE` to `duckdb`; `manifest.json` pins `none` for the `.mcpb` bundle. `BOJ_CATALOG_DIR` selects a writable catalog directory in `boj-catalog.ts`.
 - Preserve both native DuckDB and portable inline traversal. Canvas operations require an explicit canvas ID and remain scoped to the request tenant.
 
 ### Request context
@@ -93,6 +93,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 | `src/index.ts` | Tool registration, canvas setup, scheduled refresh, and teardown |
 | `src/catalog-cli.ts` | Installed `boj-catalog init\|refresh\|verify` command |
 | `src/mcp-server/tools/definitions/` | BOJ tool contracts and handlers |
+| `src/mcp-server/tools/boj-schemas.ts` | Shared catalog result schemas and database and frequency selectors |
 | `src/mcp-server/tools/boj-observation-schemas.ts` | Shared inputs and result schemas for observations and Tankan |
 | `src/services/` | Paced API client, catalog backends, observation traversal, policy and Tankan selection, SQL staging |
 | `tests/` | Unit and fixture-backed integration tests |
@@ -103,10 +104,10 @@ See [the repository tree](./docs/tree.md) and [design notes](./docs/design.md).
 
 | What | Convention | Example |
 |:-----|:-----------|:--------|
-| Files | kebab-case with suffix | `search-docs.tool.ts` |
-| Tool/resource/prompt names | snake_case | `search_docs` |
-| Directories | kebab-case | `src/services/doc-search/` |
-| Descriptions | Single string or template literal, no `+` concatenation | `'Search items by query and filter.'` |
+| Files | kebab-case with suffix | `boj-search-series.tool.ts` |
+| Tool/resource/prompt names | snake_case, `boj_` prefix | `boj_search_series` |
+| Directories | kebab-case | `src/mcp-server/tools/definitions/` |
+| Descriptions | Single string or template literal, no `+` concatenation | `'Remove a staged table and its series manifest from an existing BOJ canvas.'` |
 
 ---
 
@@ -188,7 +189,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
-| `bun run mirror:init` / `mirror:refresh` / `mirror:verify` | Run the catalog lifecycle commands from built source. Use the server’s catalog directory. |
+| `bun run mirror:init` / `mirror:refresh` / `mirror:verify` | Run `boj-catalog init` (missing or out-of-date databases), `refresh` (all), or `verify` from `dist/`. Build first, and set the same `BOJ_CATALOG_DIR` as the server |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |

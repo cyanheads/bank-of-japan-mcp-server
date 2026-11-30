@@ -6,7 +6,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import { getPolicyRates } from '@/services/boj-policy-rates.js';
-import { pageNotice, readAnnotations } from '../boj-schemas.js';
+import { optionalText, pageNotice, readAnnotations } from '../boj-schemas.js';
 
 const event = z
   .object({
@@ -25,7 +25,7 @@ export const bojGetPolicyRates = tool('boj_get_policy_rates', {
       .positive()
       .default(25)
       .describe('Change events per page, capped at 100.'),
-    cursor: z.string().optional().describe('Next cursor from a prior page with the same limit.'),
+    cursor: optionalText('Next cursor from a prior page with the same limit.'),
   }),
   output: z.object({
     rates: z
@@ -73,11 +73,7 @@ export const bojGetPolicyRates = tool('boj_get_policy_rates', {
     },
   ],
   async handler({ limit, cursor }, ctx) {
-    const result = await getPolicyRates(
-      Math.min(limit, 100),
-      cursor?.trim() || undefined,
-      ctx.signal,
-    );
+    const result = await getPolicyRates(Math.min(limit, 100), cursor, ctx.signal);
     if (limit > 100) ctx.enrich.notice(`Requested ${limit} changes; showing up to 100 per page.`);
     return {
       ...result,
