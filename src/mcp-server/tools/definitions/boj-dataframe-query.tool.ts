@@ -11,6 +11,9 @@ import { decodeBojCanvasCursor, encodeBojCanvasCursor } from '@/services/boj-can
 import { analyzeBojCanvasSql } from '@/services/boj-canvas-sql.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 
+const maxSqlLength = 65_536;
+const queryTimeoutMs = 30_000;
+
 /** Query a staged BOJ observation window or join windows on the same canvas. */
 export const bojDataframeQuery = tool('boj_dataframe_query', {
   description:
@@ -18,7 +21,10 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     canvas_id: CanvasIdSchema,
-    sql: z.string().min(1).describe('Read-only DuckDB SELECT or WITH ... SELECT statement.'),
+    sql: z
+      .string()
+      .min(1)
+      .describe('Read-only DuckDB SELECT or WITH ... SELECT, up to 65,536 UTF-16 code units.'),
     limit: z
       .number()
       .int()
@@ -97,46 +103,80 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
       when: 'Two projected columns have the same name.',
       recovery: 'Assign distinct aliases with AS in the SELECT list.',
     },
+    {
+      reason: 'sql_too_long',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The SQL exceeds 65,536 UTF-16 code units.',
+      recovery: 'Shorten the SQL to at most 65,536 UTF-16 code units.',
+    },
+    {
+      reason: 'query_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'The canvas operation reaches the 30-second SQL deadline.',
+      recovery: 'Narrow the query or retry once the canvas is available.',
+    },
   ],
-  handler(input, ctx) {
+  async handler(input, ctx) {
+    if (input.sql.length > maxSqlLength) {
+      throw ctx.fail('sql_too_long', 'SQL exceeds 65,536 UTF-16 code units.');
+    }
     const { statement, ordered } = analyzeBojCanvasSql(input.sql);
     const limit = Math.min(input.limit, 1000);
-    return withBojCanvas(input.canvas_id, ctx, async (instance, _manifests, generation) => {
-      const request = ['sql', instance.tenantId, instance.canvasId, input.sql, limit, generation];
-      const offset = decodeBojCanvasCursor(request, input.cursor);
-      const options = { denySystemCatalogs: true, signal: ctx.signal };
-      // DuckDB renames duplicates in derived tables. Inspect the original projection before minting a cursor.
-      if (offset === 0) {
-        const projection = await instance.query(statement, { ...options, rowLimit: 1, preview: 0 });
-        if (
-          new Set(projection.columns.map((name) => name.toLowerCase())).size !==
-          projection.columns.length
-        ) {
-          throw ctx.fail('duplicate_column_alias', 'SQL result column names must be unique.');
-        }
-      }
-      const page = await instance.query(
-        `SELECT * FROM (\n${statement}\n) AS boj_result LIMIT ${limit + 1} OFFSET ${offset}`,
-        { ...options, rowLimit: limit },
+    const deadline = AbortSignal.timeout(queryTimeoutMs);
+    const signal = AbortSignal.any([ctx.signal, deadline]);
+    try {
+      return await withBojCanvas(
+        input.canvas_id,
+        ctx,
+        async (instance, _manifests, generation) => {
+          const request = [
+            'sql',
+            instance.tenantId,
+            instance.canvasId,
+            input.sql,
+            limit,
+            generation,
+          ];
+          const offset = decodeBojCanvasCursor(request, input.cursor);
+          const page = await instance.query(
+            offset === 0
+              ? statement
+              : `SELECT * FROM (\n${statement}\n) AS boj_result LIMIT ${limit + 1} OFFSET ${offset}`,
+            { denySystemCatalogs: true, signal, rowLimit: limit },
+          );
+          // DuckDB renames duplicates in derived tables. Check the original projection before minting a cursor.
+          if (
+            offset === 0 &&
+            new Set(page.columns.map((name) => name.toLowerCase())).size !== page.columns.length
+          ) {
+            throw ctx.fail('duplicate_column_alias', 'SQL result column names must be unique.');
+          }
+          const hasMore = page.truncated === true;
+          return {
+            columns: page.columns,
+            rows: page.rows,
+            returned_count: page.rowCount,
+            requested_limit: input.limit,
+            applied_limit: limit,
+            has_more: hasMore,
+            truncated: hasMore && !ordered,
+            ...(hasMore &&
+              (ordered
+                ? { next_cursor: encodeBojCanvasCursor(request, offset + page.rowCount) }
+                : {
+                    hint: 'Add a top-level ORDER BY with unique tie-breakers or narrow the query, then run it again.',
+                  })),
+            attribution: BOJ_ATTRIBUTION,
+          };
+        },
+        signal,
       );
-      const hasMore = page.truncated === true;
-      return {
-        columns: page.columns,
-        rows: page.rows,
-        returned_count: page.rowCount,
-        requested_limit: input.limit,
-        applied_limit: limit,
-        has_more: hasMore,
-        truncated: hasMore && !ordered,
-        ...(hasMore &&
-          (ordered
-            ? { next_cursor: encodeBojCanvasCursor(request, offset + page.rowCount) }
-            : {
-                hint: 'Add a top-level ORDER BY with unique tie-breakers or narrow the query, then run it again.',
-              })),
-        attribution: BOJ_ATTRIBUTION,
-      };
-    });
+    } catch (error) {
+      if (!ctx.signal.aborted && deadline.aborted) {
+        throw ctx.fail('query_timeout', 'SQL query exceeded the 30-second deadline.');
+      }
+      throw error;
+    }
   },
   format: (result) => [{ type: 'text', text: JSON.stringify(result) }],
 });

@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { CanvasInstance, ColumnSchema, DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
@@ -76,8 +77,9 @@ async function withCanvas<T>(
   canvasId: string | undefined,
   ctx: Context,
   run: (instance: CanvasInstance, state: CanvasState) => Promise<T>,
+  signal = ctx.signal,
 ): Promise<T> {
-  let instance = await service.acquire(canvasId, ctx, { signal: ctx.signal });
+  let instance = await service.acquire(canvasId, ctx, { signal });
   const key = JSON.stringify([instance.tenantId, instance.canvasId]);
   const state: CanvasState = states.get(key) ?? {
     manifests: new Map<string, readonly BojCanvasSeries[]>(),
@@ -93,10 +95,16 @@ async function withCanvas<T>(
   state.expiresAtMs = Date.parse(instance.expiresAt);
   state.operations++;
   try {
-    await previous;
-    ctx.signal.throwIfAborted();
+    signal.throwIfAborted();
+    const aborted = Promise.withResolvers<never>();
+    // The old operation retains its lock; a cancelled waiter releases only its own turn.
+    {
+      using _listener = addAbortListener(signal, () => aborted.reject(signal.reason));
+      await Promise.race([previous, aborted.promise]);
+    }
+    signal.throwIfAborted();
     if (!instance.isNew) {
-      instance = await service.acquire(instance.canvasId, ctx, { signal: ctx.signal });
+      instance = await service.acquire(instance.canvasId, ctx, { signal });
     }
     return await run(instance, state);
   } finally {
@@ -135,10 +143,15 @@ export async function withBojCanvas<T>(
     manifests: ReadonlyMap<string, readonly BojCanvasSeries[]>,
     generation: number,
   ) => Promise<T>,
+  signal = ctx.signal,
 ): Promise<T> {
   const service = await requireCanvas();
-  return withCanvas(service, canvasId, ctx, (instance, state) =>
-    run(instance, state.manifests, state.generation),
+  return withCanvas(
+    service,
+    canvasId,
+    ctx,
+    (instance, state) => run(instance, state.manifests, state.generation),
+    signal,
   );
 }
 

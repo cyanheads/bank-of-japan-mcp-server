@@ -2,11 +2,13 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { disabledTool } from '@cyanheads/mcp-ts-core';
 import { createCanvasService, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { parseConfig, resetConfig } from '@cyanheads/mcp-ts-core/config';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { DuckDBConnection } from '@duckdb/node-api';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bojDataframeDescribe } from '@/mcp-server/tools/definitions/boj-dataframe-describe.tool.js';
 import { createBojDataframeDropTool } from '@/mcp-server/tools/definitions/boj-dataframe-drop.tool.js';
 import { bojDataframeQuery } from '@/mcp-server/tools/definitions/boj-dataframe-query.tool.js';
@@ -58,6 +60,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   setBojCanvas(undefined);
   try {
     await canvas?.shutdown(createMockContext(tenant));
@@ -65,6 +68,124 @@ afterEach(async () => {
     resetConfig();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it('streams one original SELECT for the first page and preserves its SQL limit and offset', async () => {
+  const { canvas_id, table_name } = await stage();
+  const sql = `SELECT period FROM ${table_name} ORDER BY period DESC LIMIT 2 OFFSET 1`;
+  const stream = vi.spyOn(DuckDBConnection.prototype, 'startStream');
+  const input = { canvas_id, sql, limit: 1 };
+  const first = resultPayload(
+    await runToolContract(bojDataframeQuery, input, { context: tenant }),
+    bojDataframeQuery.output.parse,
+  );
+  expect(stream.mock.calls).toEqual([[sql]]);
+  expect(first).toMatchObject({ rows: [{ period: '2026-02' }], has_more: true });
+  const last = resultPayload(
+    await runToolContract(
+      bojDataframeQuery,
+      { ...input, cursor: first.next_cursor },
+      { context: tenant },
+    ),
+    bojDataframeQuery.output.parse,
+  );
+  expect(stream).toHaveBeenCalledTimes(2);
+  expect(last).toMatchObject({ rows: [{ period: '2026-01' }], has_more: false });
+  expect(last).not.toHaveProperty('next_cursor');
+  expect(
+    resultPayload(
+      await runToolContract(
+        bojDataframeQuery,
+        { ...input, sql: `SELECT period FROM ${table_name} ORDER BY period LIMIT 2 OFFSET 4` },
+        { context: tenant },
+      ),
+      bojDataframeQuery.output.parse,
+    ),
+  ).toMatchObject({ columns: ['period'], rows: [], has_more: false });
+});
+
+it('bounds the raw SQL before lexical analysis, including whitespace', async () => {
+  const { canvas_id } = await stage();
+  const sql = 'SELECT 1 AS value'.padEnd(65_536);
+  const stream = vi.spyOn(DuckDBConnection.prototype, 'startStream');
+  expectToolError(
+    await runToolContract(bojDataframeQuery, { canvas_id, sql: `${sql} ` }, { context: tenant }),
+    'sql_too_long',
+    '65,536',
+  );
+  expect(stream).not.toHaveBeenCalled();
+  expect(
+    resultPayload(
+      await runToolContract(bojDataframeQuery, { canvas_id, sql }, { context: tenant }),
+      bojDataframeQuery.output.parse,
+    ),
+  ).toMatchObject({ rows: [{ value: 1 }] });
+});
+
+it('returns a recoverable timeout when the SQL deadline expires during streaming', async () => {
+  const { canvas_id } = await stage();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+  const original = DuckDBConnection.prototype.startStream;
+  const stream = vi
+    .spyOn(DuckDBConnection.prototype, 'startStream')
+    .mockImplementation(async function (
+      this: DuckDBConnection,
+      ...args: Parameters<typeof original>
+    ) {
+      deadline.abort(new DOMException('Deadline elapsed', 'TimeoutError'));
+      return original.apply(this, args);
+    });
+  expectToolError(
+    await runToolContract(
+      bojDataframeQuery,
+      { canvas_id, sql: 'SELECT 1 AS value' },
+      { context: tenant },
+    ),
+    'query_timeout',
+    'Narrow the query',
+  );
+  expect(timeout.mock.calls.filter(([ms]) => ms === 30_000)).toHaveLength(1);
+  expect(stream).toHaveBeenCalledTimes(1);
+});
+
+it('expires a queued query without releasing the running query’s canvas turn', async () => {
+  const { canvas_id } = await stage();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const original = DuckDBConnection.prototype.startStream;
+  const stream = vi.spyOn(DuckDBConnection.prototype, 'startStream');
+  stream.mockImplementationOnce(async function (this: DuckDBConnection, sql) {
+    started.resolve();
+    await release.promise;
+    return original.call(this, sql);
+  });
+  const query = (sql: string) =>
+    runToolContract(bojDataframeQuery, { canvas_id, sql }, { context: tenant });
+  const first = query('SELECT 1 AS value');
+  await started.promise;
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  let expired: Awaited<ReturnType<typeof query>> | undefined;
+  const second = query('SELECT 2 AS value').then((result) => {
+    expired = result;
+    return result;
+  });
+  const third = query('SELECT 3 AS value');
+  try {
+    await setImmediate();
+    deadline.abort(new DOMException('Deadline elapsed', 'TimeoutError'));
+    await setImmediate();
+    expect(expired).toBeDefined();
+    if (expired) expectToolError(expired, 'query_timeout', 'Narrow the query');
+    expect(stream.mock.calls).toEqual([['SELECT 1 AS value']]);
+  } finally {
+    release.resolve();
+    await Promise.all([first, second, third]);
+  }
+  const result = resultPayload(await third, bojDataframeQuery.output.parse);
+  expect(result.rows).toEqual([{ value: 3 }]);
+  expect(stream.mock.calls).toEqual([['SELECT 1 AS value'], ['SELECT 3 AS value']]);
 });
 
 async function stage(canvasId?: string, manifest = series) {

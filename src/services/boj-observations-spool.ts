@@ -1,8 +1,10 @@
 /** Write observation page fragments to private disk and read bounded newest-first slices. */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { type FileHandle, open, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from '@cyanheads/mcp-ts-core';
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { BojCanvasRow, BojCanvasSeries } from './boj-canvas.js';
 import type { DataSeries } from './boj-client.js';
 import type { PlannedSeries } from './boj-observations-plan.js';
@@ -17,32 +19,215 @@ export type WindowSeries = PlannedSeries & {
 };
 
 type Fragment = {
-  path: string;
+  file: FileHandle;
+  offsetBytes: number;
+  sizeBytes: number;
   count: number;
   nullCount: number;
   first: string;
   last: string;
 };
 
-/** Create a process-private directory for a roster window. */
-export function createSpool() {
-  return mkdtemp(join(tmpdir(), 'boj-window-'));
+const GiB = 1024 ** 3;
+
+const defaultLimits = {
+  workspaces: 128,
+  tenantWorkspaces: 16,
+  // 250 daily series across the 1850–2050 range fit at 58 JSON bytes per point.
+  workspaceBytes: GiB,
+  tenantBytes: 2 * GiB,
+  totalBytes: 4 * GiB,
+};
+
+type Usage = { workspaces: number; bytes: number };
+
+export const observationCapacityRecovery =
+  'Start without a cursor and narrow the date range or reduce series_limit, or retry after active windows expire.';
+
+function capacityError(cause?: unknown) {
+  return serviceUnavailable(
+    `Observation workspace disk capacity reached. ${observationCapacityRecovery}`,
+    { reason: 'observation_workspace_capacity', recovery: { hint: observationCapacityRecovery } },
+    { cause },
+  );
 }
 
-/** Remove the spool after its retry window ends. */
-export function removeSpool(directory: string) {
-  return rm(directory, { recursive: true, force: true });
+/** Reserve workspace admission and bytes before asynchronous I/O. */
+export class ObservationSpoolPool {
+  private readonly total: Usage = { workspaces: 0, bytes: 0 };
+  private readonly tenants = new Map<string | undefined, Usage>();
+  private readonly pending = new Set<ObservationSpool>();
+  private readonly limits: typeof defaultLimits;
+
+  constructor(limits = defaultLimits, privateDirectory = tmpdir()) {
+    this.limits = limits;
+    this.directory = privateDirectory;
+  }
+
+  private readonly directory: string;
+
+  reserve(tenantId: string | undefined) {
+    const tenant = this.tenants.get(tenantId) ?? { workspaces: 0, bytes: 0 };
+    if (
+      this.total.workspaces >= this.limits.workspaces ||
+      tenant.workspaces >= this.limits.tenantWorkspaces
+    )
+      throw serviceUnavailable(
+        'Observation workspace is busy. Retry after active windows finish.',
+        {
+          reason: 'observation_workspace_busy',
+        },
+      );
+    this.total.workspaces++;
+    tenant.workspaces++;
+    this.tenants.set(tenantId, tenant);
+    const workspace = new ObservationSpool(
+      this.directory,
+      (currentBytes, deltaBytes) => {
+        if (
+          deltaBytes > 0 &&
+          (currentBytes + deltaBytes > this.limits.workspaceBytes ||
+            tenant.bytes + deltaBytes > this.limits.tenantBytes ||
+            this.total.bytes + deltaBytes > this.limits.totalBytes)
+        )
+          throw capacityError();
+        tenant.bytes += deltaBytes;
+        this.total.bytes += deltaBytes;
+      },
+      () => {
+        this.total.workspaces--;
+        tenant.workspaces--;
+        if (tenant.workspaces === 0) this.tenants.delete(tenantId);
+        this.pending.delete(workspace);
+      },
+    );
+    return workspace;
+  }
+
+  /** Keep a failed disposal eligible for retry until the path and descriptor are both gone. */
+  async dispose(spool: ObservationSpool) {
+    this.pending.add(spool);
+    await spool.close();
+  }
+
+  get hasPendingCleanup() {
+    return this.pending.size > 0;
+  }
+
+  async retryCleanup() {
+    await Promise.all([...this.pending].map((spool) => spool.close()));
+  }
 }
 
-/** Write a fragment at its tentative page coordinate. The caller publishes only after all writes. */
-export async function storeFragment(directory: string, key: string, points: Points) {
+/** An admitted workspace opens one private file lazily and unlinks it before any data is written. */
+export class ObservationSpool {
+  private file: FileHandle | undefined;
+  private path: string | undefined;
+  private closing: Promise<void> | undefined;
+  private closed = false;
+  private readonly directory: string;
+  private readonly account: (currentBytes: number, deltaBytes: number) => void;
+  private readonly release: () => void;
+  private sizeBytes = 0;
+
+  constructor(
+    directory: string,
+    account: (currentBytes: number, deltaBytes: number) => void,
+    release: () => void,
+  ) {
+    this.directory = directory;
+    this.account = account;
+    this.release = release;
+  }
+
+  get endOffsetBytes() {
+    return this.sizeBytes;
+  }
+
+  async append(bytes: Buffer) {
+    const offsetBytes = this.sizeBytes;
+    this.account(offsetBytes, bytes.length);
+    this.sizeBytes += bytes.length;
+    try {
+      return await this.write(bytes, offsetBytes);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        'code' in error &&
+        (error.code === 'ENOSPC' || error.code === 'EDQUOT' || error.code === 'EFBIG')
+      )
+        throw capacityError(error);
+      throw error;
+    }
+  }
+
+  private async write(bytes: Buffer, offsetBytes: number) {
+    if (!this.file) {
+      const path = join(this.directory, `boj-window-${randomUUID()}`);
+      this.file = await open(path, 'wx+', 0o600);
+      this.path = path;
+      await this.unlinkPath();
+    }
+    const file = this.file;
+    let written = 0;
+    while (written < bytes.length) {
+      const { bytesWritten } = await file.write(
+        bytes,
+        written,
+        bytes.length - written,
+        offsetBytes + written,
+      );
+      if (!bytesWritten) throw new Error('Writing the observation fragment made no progress.');
+      written += bytesWritten;
+    }
+    return { file, offsetBytes, sizeBytes: bytes.length };
+  }
+
+  async rollback(offsetBytes: number) {
+    if (this.sizeBytes === offsetBytes) return;
+    if (this.path) throw new Error('The observation spool could not be unlinked.');
+    await this.file?.truncate(offsetBytes);
+    this.account(this.sizeBytes, offsetBytes - this.sizeBytes);
+    this.sizeBytes = offsetBytes;
+  }
+
+  private async unlinkPath() {
+    if (!this.path) return;
+    try {
+      await unlink(this.path);
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') throw error;
+    }
+    this.path = undefined;
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closing ??= this.finishClose();
+    try {
+      await this.closing;
+    } finally {
+      this.closing = undefined;
+    }
+  }
+
+  private async finishClose() {
+    await this.unlinkPath();
+    await this.file?.close();
+    this.account(this.sizeBytes, -this.sizeBytes);
+    this.release();
+    this.closed = true;
+  }
+}
+
+/** Append a tentative fragment. The caller publishes it only when the page commits. */
+export async function storeFragment(spool: ObservationSpool, points: Points) {
   const first = points[0];
   const last = points.at(-1);
   if (!first || !last) return;
-  const path = join(directory, key);
-  await writeFile(path, JSON.stringify(points), { mode: 0o600 });
+  const span = await spool.append(Buffer.from(JSON.stringify(points)));
   return {
-    path,
+    ...span,
     count: points.length,
     nullCount: points.reduce((count, { value }) => count + Number(value === null), 0),
     first: first.period,
@@ -55,9 +240,21 @@ function visibleCount(fragment: Fragment, includeNulls: boolean) {
 }
 
 async function readFragment(fragment: Fragment, signal: AbortSignal) {
-  return fragmentSchema.parse(
-    JSON.parse(await readFile(fragment.path, { encoding: 'utf8', signal })),
-  );
+  const bytes = Buffer.alloc(fragment.sizeBytes);
+  let read = 0;
+  while (read < bytes.length) {
+    signal.throwIfAborted();
+    const { bytesRead } = await fragment.file.read(
+      bytes,
+      read,
+      bytes.length - read,
+      fragment.offsetBytes + read,
+    );
+    if (!bytesRead) throw new Error('The observation fragment ended early.');
+    read += bytesRead;
+  }
+  signal.throwIfAborted();
+  return fragmentSchema.parse(JSON.parse(bytes.toString('utf8')));
 }
 
 /** Read one chronological slice at an offset measured from the end of the visible observations. */

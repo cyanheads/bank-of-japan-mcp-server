@@ -1,9 +1,16 @@
 {
   "bank-of-japan-mcp-server": {
     "command": "npx",
-    "args": ["-y", "@cyanheads/bank-of-japan-mcp-server"],
+    "args": [
+      "-y",
+      "@cyanheads/bank-of-japan-mcp-server"
+    ],
     "env": {
       "MCP_TRANSPORT_TYPE": "stdio"
-    }
+    },
+    "env_vars": [
+      "BOJ_CATALOG_DIR",
+      "BOJ_DATAFRAME_DROP_ENABLED"
+    ]
   }
 }

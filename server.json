@@ -16,8 +16,21 @@
       "version": "0.1.0",
       "environmentVariables": [
         {
+          "name": "BOJ_CATALOG_DIR",
+          "description": "Writable directory for the local BOJ catalog. Leave blank to use the per-user cache.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "BOJ_DATAFRAME_DROP_ENABLED",
+          "description": "Set true to expose the tool that deletes staged tables. Requires DuckDB.",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
-          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
+          "description": "Minimum log level for output (debug, info, warning, error).",
           "format": "string",
           "isRequired": false,
           "default": "info"
@@ -34,6 +47,19 @@
       "runtimeHint": "npx",
       "version": "0.1.0",
       "environmentVariables": [
+        {
+          "name": "BOJ_CATALOG_DIR",
+          "description": "Writable directory for the local BOJ catalog. Leave blank to use the per-user cache.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "BOJ_DATAFRAME_DROP_ENABLED",
+          "description": "Set true to expose the tool that deletes staged tables. Requires DuckDB.",
+          "format": "string",
+          "isRequired": false,
+          "default": "false"
+        },
         {
           "name": "MCP_TRANSPORT_TYPE",
           "description": "Selects the HTTP transport.",
@@ -62,6 +88,12 @@
           "default": "/mcp"
         },
         {
+          "name": "MCP_PUBLIC_URL",
+          "description": "Public origin for TLS-terminating proxies (e.g. https://mcp.example.com). Leave unset for direct deployments.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "MCP_AUTH_MODE",
           "description": "Authentication mode to use: 'none', 'jwt', or 'oauth'.",
           "format": "string",
@@ -70,7 +102,7 @@
         },
         {
           "name": "MCP_LOG_LEVEL",
-          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
+          "description": "Minimum log level for output (debug, info, warning, error).",
           "format": "string",
           "isRequired": false,
           "default": "info"

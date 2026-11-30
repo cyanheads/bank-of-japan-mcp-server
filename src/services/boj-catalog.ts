@@ -277,11 +277,12 @@ export function createBojCatalog() {
             ? ['only']
             : ['only', 'exclude']
           : [undefined];
-      for (const exactMode of passOrder) {
+      const passes = passOrder.map((exactMode) => ({ ...filter, ...(exactMode && { exactMode }) }));
+      for (const pass of passes) {
         for (const snapshot of snapshots) {
           const page = await store.select(
             snapshot,
-            { ...filter, ...(exactMode ? { exactMode } : {}) },
+            pass,
             input.limit - rows.length,
             remainingOffset,
             signal,
@@ -301,16 +302,8 @@ export function createBojCatalog() {
           participating.push(co);
           if (freshness(co)) enqueue('CO');
           excludedCoMatches = 0;
-          for (const exactMode of passOrder) {
-            excludedCoMatches += (
-              await store.select(
-                co,
-                { ...filter, ...(exactMode ? { exactMode } : {}) },
-                0,
-                0,
-                signal,
-              )
-            ).total;
+          for (const pass of passes) {
+            excludedCoMatches += (await store.select(co, pass, 0, 0, signal)).total;
           }
           excludedCoStatus = 'complete';
         } else {

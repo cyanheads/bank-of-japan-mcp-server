@@ -4,20 +4,60 @@
   "version": "0.1.0",
   "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/bank-of-japan-mcp-server#readme",
   "repository": "https://github.com/cyanheads/bank-of-japan-mcp-server",
   "license": "Apache-2.0",
-  "keywords": ["mcp", "mcp-server", "model-context-protocol", "bank-of-japan", "japan", "economic-data", "time-series", "tankan", "monetary-policy", "ai-agents", "ai-tools", "typescript", "cyanheads"],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "bank-of-japan",
+    "japan",
+    "economic-data",
+    "time-series",
+    "tankan",
+    "monetary-policy",
+    "ai-agents",
+    "ai-tools",
+    "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
+    "cyanheads"
+  ],
+  "userConfig": {
+    "BOJ_CATALOG_DIR": {
+      "title": "Catalog directory",
+      "description": "Writable directory for the local BOJ catalog. Leave blank to use the per-user cache.",
+      "type": "string",
+      "required": false,
+      "default": "",
+      "sensitive": false
+    },
+    "BOJ_DATAFRAME_DROP_ENABLED": {
+      "title": "Enable dataframe drop",
+      "description": "Set true to expose the tool that deletes staged tables. Requires DuckDB.",
+      "type": "string",
+      "required": false,
+      "default": "",
+      "sensitive": false
+    }
+  },
   "mcpServers": {
     "bank-of-japan-mcp-server": {
       "command": "npx",
-      "args": ["-y", "@cyanheads/bank-of-japan-mcp-server"],
+      "args": [
+        "-y",
+        "@cyanheads/bank-of-japan-mcp-server"
+      ],
       "env": {
-        "MCP_TRANSPORT_TYPE": "stdio"
+        "MCP_TRANSPORT_TYPE": "stdio",
+        "BOJ_CATALOG_DIR": "${user_config.BOJ_CATALOG_DIR}",
+        "BOJ_DATAFRAME_DROP_ENABLED": "${user_config.BOJ_DATAFRAME_DROP_ENABLED}"
       }
     }
   }

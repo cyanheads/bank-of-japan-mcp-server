@@ -4,6 +4,7 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 import { generationChanged, type SeriesMetadata } from '@/services/boj-catalog-model.js';
 import { BOJ_DATABASES } from '@/services/boj-databases.js';
 import { runBojObservations } from '@/services/boj-observations.js';
+import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
 import { observationFields, observationOutput } from '../boj-observation-schemas.js';
 import { FREQUENCY_CODES } from '../boj-schemas.js';
@@ -106,6 +107,13 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The workspace is full or the window is being collected.',
       recovery: 'Retry the same request after active windows finish.',
+    },
+    {
+      reason: 'observation_workspace_capacity',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Collecting the observation window would exceed available temporary storage.',
+      recovery: observationCapacityRecovery,
     },
     {
       reason: 'ambiguous_code',

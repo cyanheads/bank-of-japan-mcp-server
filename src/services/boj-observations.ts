@@ -17,8 +17,8 @@ import {
   planObservations,
 } from './boj-observations-plan.js';
 import {
-  createSpool,
-  removeSpool,
+  type ObservationSpool,
+  ObservationSpoolPool,
   sliceSeries,
   storeFragment,
   type WindowSeries,
@@ -66,14 +66,13 @@ type Select = (
 type Staging = Awaited<ReturnType<typeof stageBojWindow>>;
 type Spool = {
   id: string;
-  directory: string;
+  storage: ObservationSpool;
   fingerprint: string;
   selection: ObservationSelection;
   canvasId: string | undefined;
   offset: number;
   rows: WindowSeries[];
   byCode: Map<string, WindowSeries>;
-  revisions: Map<string, string>;
   reconciled: Set<string>;
   reportedMissing: Set<string>;
   requests: ObservationRequest[];
@@ -88,7 +87,7 @@ const retryMs = 30 * 60_000;
 const callBudgetMs = 35_000;
 const pageStartBudgetMs = 8_000;
 const spools = new Map<string, Spool>();
-const maxSpools = 128;
+const spoolPool = new ObservationSpoolPool();
 const cursorKey = randomBytes(32);
 const processId = randomBytes(8).toString('base64url');
 const cursorSchema = z.union([
@@ -151,16 +150,17 @@ function expireSpools() {
     (spool) => !spool.busy && spool.expiresAt <= Date.now(),
   );
   for (const spool of expired) spools.delete(spool.id);
-  return Promise.all(expired.map(({ directory }) => removeSpool(directory)));
+  return Promise.all([
+    spoolPool.retryCleanup(),
+    ...expired.map(({ storage }) => spoolPool.dispose(storage)),
+  ]);
 }
 
 let sweeper: ReturnType<typeof setInterval> | undefined;
 function startSweeper(ctx: Context) {
-  sweeper ??= setInterval(() => {
-    expireSpools().catch((error: unknown) =>
-      ctx.log.warning('BOJ spool cleanup failed', { error }),
-    );
-    if (!spools.size) {
+  sweeper ??= setInterval(async () => {
+    await expireSpools().catch(() => ctx.log.warning('BOJ observation workspace cleanup failed.'));
+    if (!spools.size && !spoolPool.hasPendingCleanup) {
       clearInterval(sweeper);
       sweeper = undefined;
     }
@@ -173,7 +173,19 @@ export async function closeObservationSpools() {
   sweeper = undefined;
   const pending = [...spools.values()];
   spools.clear();
-  await Promise.all(pending.map(({ directory }) => removeSpool(directory)));
+  await Promise.all([
+    spoolPool.retryCleanup(),
+    ...pending.map(({ storage }) => spoolPool.dispose(storage)),
+  ]);
+}
+
+async function disposeWorkspace(storage: ObservationSpool, ctx: Context) {
+  try {
+    await spoolPool.dispose(storage);
+  } catch {
+    ctx.log.warning('BOJ observation workspace cleanup failed.');
+    startSweeper(ctx);
+  }
 }
 
 function qualified(db: string, code: string) {
@@ -281,7 +293,7 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     const series = spool.byCode.get(key);
     if (!series || seen.has(entry.code))
       throw serializationError('BOJ returned a duplicate or unexpected series.');
-    const expected = spool.revisions.get(key) ?? series.metadata.lastUpdate;
+    const expected = series.metadata.lastUpdate;
     if (expected && expected !== entry.lastUpdate) throw invalidCursor('cursor_expired');
     seen.add(entry.code);
     const points = entry.observations.filter(
@@ -294,12 +306,8 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     const previous = series.fragments.at(-1);
     if (previous && points[0] && previous.last >= points[0].period)
       throw serializationError('BOJ returned overlapping observation periods.');
-    const fragment = await storeFragment(
-      spool.directory,
-      `${spool.nextPage}-${series.metadata.ordinal}`,
-      points,
-    );
-    updates.push({ key, series, fragment, revision: entry.lastUpdate });
+    const fragment = await storeFragment(spool.storage, points);
+    updates.push({ series, fragment, revision: entry.lastUpdate });
   }
 
   const missing =
@@ -315,8 +323,7 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
   if (missing.length && request.exact)
     throw serializationError('BOJ omitted a requested series from its exact export.');
   signal.throwIfAborted();
-  for (const { key, series, fragment, revision } of updates) {
-    spool.revisions.set(key, revision);
+  for (const { series, fragment, revision } of updates) {
     if (revision && !series.metadata.lastUpdate) {
       series.metadata = { ...series.metadata, lastUpdate: revision };
     }
@@ -415,53 +422,51 @@ export async function runBojObservations(
         throw invalidCursor('cursor_mismatch');
     }
     const offset = selectionCursor?.[4] ?? 0;
-    const selection = await select(offset, seriesLimit, ctx.signal);
-    if ('status' in selection)
-      return {
-        ...base,
-        ...selection,
-        hint: 'Retry after the named catalog databases load, or select a ready database.',
+    await expireSpools().catch(() => ctx.log.warning('BOJ observation workspace cleanup failed.'));
+    ctx.signal.throwIfAborted();
+    const storage = spoolPool.reserve(ctx.tenantId);
+    try {
+      const selection = await select(offset, seriesLimit, ctx.signal);
+      ctx.signal.throwIfAborted();
+      if ('status' in selection)
+        return {
+          ...base,
+          ...selection,
+          hint: 'Retry after the named catalog databases load, or select a ready database.',
+        };
+      if (selectionCursor && selectionCursor[3] !== fingerprint(selection.generation))
+        throw invalidCursor('cursor_expired');
+      if (selectionCursor && offset >= selection.total) throw invalidCursor('cursor_mismatch');
+      if (!selection.rows.length) dateWindow('D', start, end);
+      const plan = planObservations(selection.rows, start, end, selection.layerRequest);
+      const rows: WindowSeries[] = plan.rows.map((row) => ({
+        ...row,
+        fragments: [],
+        count: 0,
+        nullCount: 0,
+      }));
+      spool = {
+        id: randomUUID(),
+        storage,
+        fingerprint: requestFingerprint,
+        canvasId,
+        selection,
+        offset,
+        rows,
+        byCode: new Map(rows.map((row) => [qualified(row.metadata.db, row.metadata.code), row])),
+        reconciled: new Set(),
+        reportedMissing: new Set(selection.not_found),
+        requests: plan.requests,
+        nextPage: 0,
+        exportDates: new Set(),
+        expiresAt: Date.now() + retryMs,
+        busy: false,
       };
-    if (selectionCursor && selectionCursor[3] !== fingerprint(selection.generation))
-      throw invalidCursor('cursor_expired');
-    if (selectionCursor && offset >= selection.total) throw invalidCursor('cursor_mismatch');
-    if (!selection.rows.length) dateWindow('D', start, end);
-    const plan = planObservations(selection.rows, start, end, selection.layerRequest);
-    await expireSpools();
-    const directory = await createSpool();
-    if (spools.size >= maxSpools) {
-      await removeSpool(directory);
-      throw serviceUnavailable(
-        'Observation workspace is busy. Retry after active windows expire.',
-        { reason: 'observation_workspace_busy' },
-      );
+      spools.set(spool.id, spool);
+      startSweeper(ctx);
+    } finally {
+      if (!spool) await disposeWorkspace(storage, ctx);
     }
-    const rows: WindowSeries[] = plan.rows.map((row) => ({
-      ...row,
-      fragments: [],
-      count: 0,
-      nullCount: 0,
-    }));
-    spool = {
-      id: randomUUID(),
-      directory,
-      fingerprint: requestFingerprint,
-      canvasId,
-      selection,
-      offset,
-      rows,
-      byCode: new Map(rows.map((row) => [qualified(row.metadata.db, row.metadata.code), row])),
-      revisions: new Map(),
-      reconciled: new Set(),
-      reportedMissing: new Set(selection.not_found),
-      requests: plan.requests,
-      nextPage: 0,
-      exportDates: new Set(),
-      expiresAt: Date.now() + retryMs,
-      busy: false,
-    };
-    spools.set(spool.id, spool);
-    startSweeper(ctx);
   }
 
   if (spool.busy)
@@ -479,10 +484,20 @@ export async function runBojObservations(
       request && performance.now() - startTime < pageStartBudgetMs;
       request = spool.requests[0]
     ) {
+      const checkpoint = spool.storage.endOffsetBytes;
       try {
         await collectPage(spool, request, signal);
       } catch (error) {
+        try {
+          await spool.storage.rollback(checkpoint);
+        } catch {
+          spools.delete(spool.id);
+          await disposeWorkspace(spool.storage, ctx);
+          throw error;
+        }
         ctx.signal.throwIfAborted();
+        if (error instanceof McpError && error.data?.reason === 'observation_workspace_capacity')
+          throw error;
         if (deadline.aborted) break;
         throw error;
       }
@@ -596,15 +611,17 @@ export async function runBojObservations(
         canvasId && { canvas_hint: spool.staging.hint }),
     };
     if (!complete.next_cursor && kind !== 'collection' && kind !== 'inline') {
-      await removeSpool(spool.directory);
       spools.delete(spool.id);
+      await disposeWorkspace(spool.storage, ctx);
     }
     return complete;
   } catch (error) {
     // A first call that fails before handing out a cursor cannot be resumed.
-    if (kind !== 'collection' && kind !== 'inline') {
-      spools.delete(spool.id);
-      await removeSpool(spool.directory);
+    if (
+      (kind !== 'collection' && kind !== 'inline') ||
+      (error instanceof McpError && error.data?.reason === 'observation_workspace_capacity')
+    ) {
+      if (spools.delete(spool.id)) await disposeWorkspace(spool.storage, ctx);
     }
     throw error;
   } finally {

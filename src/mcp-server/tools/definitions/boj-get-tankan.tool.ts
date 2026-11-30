@@ -5,6 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { runBojObservations } from '@/services/boj-observations.js';
+import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
 import {
   decodeTankan,
@@ -160,6 +161,13 @@ export const bojGetTankan = tool('boj_get_tankan', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'The workspace is full or the window is being collected.',
       recovery: 'Retry the same request after active windows finish.',
+    },
+    {
+      reason: 'observation_workspace_capacity',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Collecting the observation window would exceed available temporary storage.',
+      recovery: observationCapacityRecovery,
     },
     {
       reason: 'invalid_tankan_dimension',

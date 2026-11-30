@@ -2,11 +2,13 @@
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bojListReference } from '@/mcp-server/tools/definitions/boj-list-reference.tool.js';
 import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
 import { createFlatCatalog } from '@/services/boj-catalog-flat.js';
+import { createSqliteCatalog } from '@/services/boj-catalog-sqlite.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
 import {
   expectToolError,
@@ -15,7 +17,10 @@ import {
   resultPayload,
 } from '../helpers/boj-fixtures.js';
 
-const nativeDriver = vi.hoisted(() => ({ error: undefined as Error | undefined }));
+const nativeDriver = vi.hoisted(() => ({
+  error: undefined as Error | undefined,
+  inspect: undefined as ((handle: SqliteHandle) => void) | undefined,
+}));
 
 vi.mock('@cyanheads/mcp-ts-core/mirror', async (importOriginal) => {
   const mirror = await importOriginal<typeof import('@cyanheads/mcp-ts-core/mirror')>();
@@ -23,7 +28,17 @@ vi.mock('@cyanheads/mcp-ts-core/mirror', async (importOriginal) => {
     ...mirror,
     sqliteMirrorStore(...args: Parameters<typeof mirror.sqliteMirrorStore>) {
       if (nativeDriver.error) throw nativeDriver.error;
-      return mirror.sqliteMirrorStore(...args);
+      const store = mirror.sqliteMirrorStore(...args);
+      const inspect = nativeDriver.inspect;
+      if (inspect) {
+        const raw = store.raw.bind(store);
+        vi.spyOn(store, 'raw').mockImplementation(async () => {
+          const handle = await raw();
+          inspect(handle);
+          return handle;
+        });
+      }
+      return store;
     },
   };
 });
@@ -55,6 +70,7 @@ beforeEach(async () => {
   md09Rows = [];
   failExport = false;
   nativeDriver.error = undefined;
+  nativeDriver.inspect = undefined;
   vi.stubGlobal(
     'fetch',
     vi.fn((url: URL) => {
@@ -197,6 +213,55 @@ it('preserves duplicate MD09 codes in both branches and resolves each code only 
   ]);
   await expect(catalog.verify()).resolves.toMatchObject({ ready: ['MD09'] });
   expect(fetched).toEqual(['MD09']);
+});
+
+it('seeks by code for the first active occurrence on a reopened catalog', async () => {
+  md09Rows = [
+    metadataRow('SAME', { NAME_OF_TIME_SERIES: '(Discontinued) first', LAYER2: 1 }),
+    metadataRow('OTHER', { LAYER2: 2 }),
+    metadataRow('SAME', { LAYER2: 3 }),
+    metadataRow('SAME', { LAYER2: 4 }),
+  ];
+  const signal = new AbortController().signal;
+  const storage = await createSqliteCatalog(directory);
+  try {
+    await storage.replace('MD09', signal, false);
+  } finally {
+    await storage.close();
+  }
+
+  const inspect = vi.fn((handle: SqliteHandle) => vi.spyOn(handle, 'prepare'));
+  nativeDriver.inspect = inspect;
+  const reopened = await createSqliteCatalog(directory);
+  try {
+    const generation = await reopened.generation('MD09');
+    if (!generation) throw new Error('Expected the published MD09 generation.');
+    const codes = ['SAME', 'OTHER', 'MISSING'];
+    const filter = { codes, activeOnly: true, uniqueCodes: true };
+    expect(await reopened.select(generation, filter, 1, 1, signal)).toMatchObject({
+      total: 2,
+      rows: [{ code: 'SAME', ordinal: 3, layer: [1, 3, 0, 0, 0] }],
+    });
+    const handle = inspect.mock.calls[0]?.[0];
+    if (!handle) throw new Error('Expected to observe the catalog connection.');
+    const calls = vi.mocked(handle.prepare).mock.calls;
+    const queries = calls.map(([sql]) => sql).filter((sql) => sql.includes('AS occurrence'));
+    expect(queries).toHaveLength(2);
+    for (const sql of queries) {
+      const paging = sql.includes('LIMIT') ? [1, 1] : [];
+      const details = handle
+        .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all('MD09', generation.id, JSON.stringify(codes), ...paging)
+        .map(({ detail }) => detail);
+      expect(details).toContainEqual(expect.stringMatching(/SEARCH occurrence .+\([^)]*\bcode=\?/));
+    }
+    expect(await reopened.select(generation, filter, 1, 2, signal)).toEqual({ total: 2, rows: [] });
+    expect(
+      await reopened.select(generation, { ...filter, codes: ['MISSING'] }, 1, 0, signal),
+    ).toEqual({ total: 0, rows: [] });
+  } finally {
+    await reopened.close();
+  }
 });
 
 it('serves the previous generation during a failed refresh and invalidates its cursor after replacement', async () => {
@@ -350,10 +415,14 @@ it('keeps the portable file generation visible after an invalid replacement', as
   await storage.close();
 });
 
-it('falls back from an unavailable native driver and keeps using its published catalog after reopen', async () => {
-  nativeDriver.error = Object.assign(new Error('Native binding could not load.'), {
-    code: 'ERR_DLOPEN_FAILED',
-  });
+it.each([
+  ['ERR_DLOPEN_FAILED', 'Native binding could not load.'],
+  [
+    'MODULE_NOT_FOUND',
+    "Cannot find module '/app/node_modules/better-sqlite3/build/Release/better_sqlite3.node'",
+  ],
+])('uses the portable catalog after a native driver %s and on reopen', async (code, message) => {
+  nativeDriver.error = Object.assign(new Error(message), { code });
   expect(await search({ query: "fm08'usd", db: '', frequency: '', cursor: '' })).toMatchObject({
     status: 'ready',
     series: [{ code: 'USD', db: 'FM08' }],

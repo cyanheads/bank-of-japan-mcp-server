@@ -1,17 +1,19 @@
 /** Observation and Tankan workflows over BOJ wire fixtures, the real catalog and the real spool. */
+
+import * as filesystem from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanvasService, type DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { parseConfig, resetConfig } from '@cyanheads/mcp-ts-core/config';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bojDataframeDescribe } from '@/mcp-server/tools/definitions/boj-dataframe-describe.tool.js';
 import { bojDataframeQuery } from '@/mcp-server/tools/definitions/boj-dataframe-query.tool.js';
 import { bojGetSeriesObservations } from '@/mcp-server/tools/definitions/boj-get-series-observations.tool.js';
 import { bojGetTankan } from '@/mcp-server/tools/definitions/boj-get-tankan.tool.js';
 import { setBojCanvas } from '@/services/boj-canvas.js';
-import { closeObservationSpools } from '@/services/boj-observations.js';
+import { closeObservationSpools, runBojObservations } from '@/services/boj-observations.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
 import {
   dataResponse,
@@ -21,6 +23,35 @@ import {
   metadataRow,
   resultPayload,
 } from '../helpers/boj-fixtures.js';
+
+vi.mock('node:fs/promises', { spy: true });
+
+const storage = vi.hoisted(() => {
+  const defaults = {
+    workspaces: 4,
+    tenantWorkspaces: 4,
+    workspaceBytes: 64 * 1024 ** 2,
+    tenantBytes: 64 * 1024 ** 2,
+    totalBytes: 64 * 1024 ** 2,
+  };
+  return { defaults, limits: { ...defaults }, directory: '' };
+});
+
+vi.mock('@/services/boj-observations-spool.js', async (loadOriginal) => {
+  const original = await loadOriginal<typeof import('@/services/boj-observations-spool.js')>();
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  storage.directory = mkdtempSync(join(tmpdir(), 'boj-observation-spool-fixture-'));
+  return {
+    ...original,
+    ObservationSpoolPool: class extends original.ObservationSpoolPool {
+      constructor() {
+        super(storage.limits, storage.directory);
+      }
+    },
+  };
+});
 
 type Metadata = ReturnType<typeof metadataRow>;
 type ObservationCall = Parameters<typeof runToolContract<typeof bojGetSeriesObservations>>[1];
@@ -37,6 +68,7 @@ let respond: (url: URL) => Response;
 let requests: URL[];
 
 beforeEach(async () => {
+  Object.assign(storage.limits, storage.defaults);
   directory = await mkdtemp(join(tmpdir(), 'boj-observations-test-'));
   vi.stubEnv('BOJ_CATALOG_DIR', directory);
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -61,6 +93,8 @@ beforeEach(async () => {
     }),
   );
 });
+
+afterAll(() => rm(storage.directory, { recursive: true, force: true }));
 
 afterEach(async () => {
   setBojCanvas(undefined);
@@ -94,6 +128,242 @@ async function tankan(input: TankanCall) {
     bojGetTankan.output.parse,
   );
 }
+
+it('returns empty windows without creating observation scratch directories', async () => {
+  catalogs.set('FM08', []);
+  await getCatalog().resolveCodes(["FM08'ABSENT"], new AbortController().signal);
+  vi.mocked(filesystem.mkdtemp).mockClear();
+  vi.mocked(filesystem.open).mockClear();
+  const result = await observe({ codes: ["FM08'ABSENT"] });
+  expect(result).toMatchObject({ status: 'ready', series: [], not_found: ["FM08'ABSENT"] });
+  expect(filesystem.mkdtemp).not.toHaveBeenCalled();
+  expect(filesystem.open).not.toHaveBeenCalled();
+});
+
+it('reserves admission before selection and releases it when selection is cancelled', async () => {
+  storage.limits.tenantWorkspaces = 1;
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const waiting = vi.fn(async () => {
+    entered.resolve();
+    await resume.promise;
+    return { rows: [], total: 0, generation: 'fixture', stale: [] };
+  });
+  const select = vi.fn(async () => ({ rows: [], total: 0, generation: 'fixture', stale: [] }));
+  const first = runBojObservations(
+    'boj_get_series_observations',
+    {},
+    {},
+    waiting,
+    createMockContext({ ...tenant, signal: controller.signal }),
+  );
+  const cancelled = expect(first).rejects.toMatchObject({ name: 'AbortError' });
+  try {
+    await entered.promise;
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, { codes: ["FM08'ABSENT"] }, contract),
+      'observation_workspace_busy',
+    );
+    expect(
+      await runBojObservations(
+        'boj_get_series_observations',
+        {},
+        {},
+        select,
+        createMockContext({ tenantId: 'other-fixture' }),
+      ),
+    ).toMatchObject({ status: 'ready', series: [] });
+  } finally {
+    controller.abort();
+    resume.resolve();
+    await cancelled;
+  }
+  expect(
+    await runBojObservations(
+      'boj_get_series_observations',
+      {},
+      {},
+      select,
+      createMockContext(tenant),
+    ),
+  ).toMatchObject({ status: 'ready', series: [] });
+});
+
+it('releases the first-call reservation when the catalog is cold or selection fails', async () => {
+  storage.limits.workspaces = 1;
+  const context = createMockContext(tenant);
+  const unavailable = await runBojObservations(
+    'boj_get_series_observations',
+    {},
+    {},
+    async () => ({ status: 'catalog_loading', failed: [], missing: ['FM08'], ready: [] }),
+    context,
+  );
+  expect(unavailable).toMatchObject({ status: 'catalog_loading', missing: ['FM08'] });
+  const failure = new Error('Fixture selection failure.');
+  await expect(
+    runBojObservations(
+      'boj_get_series_observations',
+      {},
+      {},
+      async () => {
+        throw failure;
+      },
+      context,
+    ),
+  ).rejects.toBe(failure);
+  expect(
+    await runBojObservations(
+      'boj_get_series_observations',
+      {},
+      {},
+      async () => ({ rows: [], total: 0, generation: 'fixture', stale: [] }),
+      context,
+    ),
+  ).toMatchObject({ status: 'ready', series: [] });
+  expect(await filesystem.readdir(storage.directory)).toEqual([]);
+});
+
+it('reports disk capacity before opening a file and accepts a narrower observation window', async () => {
+  storage.limits.workspaceBytes = 45;
+  catalogs.set('FM08', [metadataRow('MONTHLY')]);
+  respond = (url) => dataResponse(url, [dataRow('MONTHLY', 'MONTHLY', [202601, 202602], [1, 2])]);
+  const input = { codes: ["FM08'MONTHLY"] };
+  vi.mocked(filesystem.open).mockClear();
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, input, contract),
+    'observation_workspace_capacity',
+    'narrow the date range',
+  );
+  expect(
+    vi
+      .mocked(filesystem.open)
+      .mock.calls.some(([path]) => typeof path === 'string' && path.startsWith(storage.directory)),
+  ).toBe(false);
+  expect(await observe({ ...input, end_date: '2026-01' })).toMatchObject({
+    status: 'ready',
+    series: [{ observations: [{ date: '2026-01', value: 1 }] }],
+  });
+  expect(await filesystem.readdir(storage.directory)).toEqual([]);
+});
+
+it('holds admission and allocated bytes until a failed disposal can be retried', async () => {
+  storage.limits.tenantWorkspaces = 1;
+  storage.limits.totalBytes = 100;
+  catalogs.set('FM08', [metadataRow('MONTHLY')]);
+  respond = (url) => dataResponse(url, [dataRow('MONTHLY', 'MONTHLY', [202601, 202602], [1, 2])]);
+  const input = { codes: ["FM08'MONTHLY"], limit: 1 };
+  const actual = await vi.importActual<typeof filesystem>('node:fs/promises');
+  let allowClose = false;
+  vi.mocked(filesystem.open).mockImplementation(async (...args) => {
+    const file = await actual.open(...args);
+    if (typeof args[0] === 'string' && args[0].startsWith(storage.directory)) {
+      const close = file.close.bind(file);
+      vi.spyOn(file, 'close').mockImplementation(async () => {
+        if (!allowClose) throw new Error('Fixture close failure.');
+        await close();
+      });
+    }
+    return file;
+  });
+  try {
+    const first = await observe(input);
+    expect(first.next_cursor).toBeTypeOf('string');
+    expect(await filesystem.readdir(storage.directory)).toEqual([]);
+    vi.setSystemTime(Date.now() + 31 * 60_000);
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, input, contract),
+      'observation_workspace_busy',
+    );
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, input, {
+        context: { tenantId: 'other-fixture' },
+      }),
+      'observation_workspace_capacity',
+      'after active windows expire',
+    );
+  } finally {
+    allowClose = true;
+  }
+  expect(await observe(input)).toMatchObject({ status: 'ready', returned_count: 1 });
+});
+
+it('limits aggregate disk use per tenant while other tenants can collect', async () => {
+  storage.limits.tenantBytes = 100;
+  catalogs.set('FM08', [metadataRow('MONTHLY')]);
+  respond = (url) => dataResponse(url, [dataRow('MONTHLY', 'MONTHLY', [202601, 202602], [1, 2])]);
+  const input = { codes: ["FM08'MONTHLY"], limit: 1 };
+  expect(await observe(input)).toMatchObject({ status: 'ready', returned_count: 1 });
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, input, contract),
+    'observation_workspace_capacity',
+    'reduce series_limit',
+  );
+  expect(
+    resultPayload(
+      await runToolContract(bojGetSeriesObservations, input, {
+        context: { tenantId: 'other-fixture' },
+      }),
+      bojGetSeriesObservations.output.parse,
+    ),
+  ).toMatchObject({ status: 'ready', returned_count: 1 });
+});
+
+it('keeps a failed unlink pending and never writes observations to a named file', async () => {
+  storage.limits.tenantWorkspaces = 1;
+  catalogs.set('FM08', [metadataRow('MONTHLY')]);
+  respond = (url) => dataResponse(url, [dataRow('MONTHLY', 'MONTHLY', [202601], [1])]);
+  const input = { codes: ["FM08'MONTHLY"] };
+  const actual = await vi.importActual<typeof filesystem>('node:fs/promises');
+  let allowUnlink = false;
+  vi.mocked(filesystem.unlink).mockImplementation(async (path) => {
+    if (typeof path === 'string' && path.startsWith(storage.directory) && !allowUnlink) {
+      throw new Error('Fixture unlink failure.');
+    }
+    await actual.unlink(path);
+  });
+  try {
+    expect((await runToolContract(bojGetSeriesObservations, input, contract)).isError).toBe(true);
+    const entries = await filesystem.readdir(storage.directory);
+    expect(entries).toHaveLength(1);
+    expect(await filesystem.stat(join(storage.directory, entries[0]!))).toMatchObject({ size: 0 });
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, input, contract),
+      'observation_workspace_busy',
+    );
+  } finally {
+    allowUnlink = true;
+  }
+  expect(await observe(input)).toMatchObject({ status: 'ready', returned_count: 1 });
+  expect(await filesystem.readdir(storage.directory)).toEqual([]);
+});
+
+it('rolls back a failed page write and surfaces filesystem capacity on both result surfaces', async () => {
+  storage.limits.tenantWorkspaces = 1;
+  catalogs.set('FM08', [metadataRow('MONTHLY')]);
+  respond = (url) => dataResponse(url, [dataRow('MONTHLY', 'MONTHLY', [202601], [1])]);
+  const actual = await vi.importActual<typeof filesystem>('node:fs/promises');
+  let failWrite = true;
+  vi.mocked(filesystem.open).mockImplementation(async (...args) => {
+    const file = await actual.open(...args);
+    if (typeof args[0] === 'string' && args[0].startsWith(storage.directory) && failWrite) {
+      failWrite = false;
+      vi.spyOn(file, 'write').mockRejectedValueOnce(
+        Object.assign(new Error('Fixture filesystem full.'), { code: 'ENOSPC' }),
+      );
+    }
+    return file;
+  });
+  const input = { codes: ["FM08'MONTHLY"] };
+  expectToolError(
+    await runToolContract(bojGetSeriesObservations, input, contract),
+    'observation_workspace_capacity',
+    'narrow the date range',
+  );
+  expect(await observe(input)).toMatchObject({ status: 'ready', returned_count: 1 });
+  expect(await filesystem.readdir(storage.directory)).toEqual([]);
+});
 
 it('trims daily windows after month-wide fetches and traverses dated nulls and zero', async () => {
   catalogs.set('FM08', [

@@ -4,11 +4,12 @@
   "version": "0.1.0",
   "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "cyanheads",
-    "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "name": "cyanheads"
   },
-  "repository": { "type": "git", "url": "https://github.com/cyanheads/bank-of-japan-mcp-server" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cyanheads/bank-of-japan-mcp-server"
+  },
   "homepage": "https://github.com/cyanheads/bank-of-japan-mcp-server#readme",
   "license": "Apache-2.0",
   "server": {
@@ -21,14 +22,41 @@
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
         "CANVAS_PROVIDER_TYPE": "none",
-        "NODE_ENV": "production"
+        "NODE_ENV": "production",
+        "BOJ_CATALOG_DIR": "${user_config.BOJ_CATALOG_DIR}",
+        "BOJ_DATAFRAME_DROP_ENABLED": "${user_config.BOJ_DATAFRAME_DROP_ENABLED}",
+        "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }
   },
   "compatibility": {
-    "runtimes": { "node": ">=24.0.0" }
+    "runtimes": {
+      "node": ">=24.0.0"
+    }
   },
   "tools_generated": true,
   "prompts_generated": true,
-  "user_config": {}
+  "user_config": {
+    "BOJ_CATALOG_DIR": {
+      "title": "Catalog directory",
+      "description": "Writable directory for the local BOJ catalog. Leave blank to use the per-user cache.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
+    "BOJ_DATAFRAME_DROP_ENABLED": {
+      "title": "Enable dataframe drop",
+      "description": "Set true to expose the tool that deletes staged tables. Requires DuckDB.",
+      "type": "string",
+      "required": false,
+      "default": ""
+    },
+    "MCP_LOG_LEVEL": {
+      "title": "Log level",
+      "description": "Minimum log level for output (debug, info, warning, error).",
+      "type": "string",
+      "required": false,
+      "default": "info"
+    }
+  }
 }

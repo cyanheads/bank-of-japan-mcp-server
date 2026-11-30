@@ -24,6 +24,7 @@ import { metadataRows } from './boj-client.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 
 const BATCH_SIZE = 500;
+const CODE_INDEX = 'catalog_code_db_generation_idx';
 
 function selector(generation: CatalogGeneration, filter: CatalogFilter) {
   const where = [
@@ -46,8 +47,9 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
   if (filter.activeOnly) where.push('r.discontinued = 0');
   if (filter.uniqueCodes) {
     const active = filter.activeOnly ? 'AND occurrence.discontinued = 0' : '';
+    // SQLite favors the ordinal index for MIN, which can scan the generation for each code.
     where.push(
-      `r.ordinal = (SELECT MIN(occurrence.ordinal) FROM catalog AS occurrence WHERE occurrence.code = r.code AND occurrence.db = r.db AND occurrence.generation = r.generation ${active})`,
+      `r.ordinal = (SELECT MIN(occurrence.ordinal) FROM catalog AS occurrence INDEXED BY ${CODE_INDEX} WHERE occurrence.code = r.code AND occurrence.db = r.db AND occurrence.generation = r.generation ${active})`,
     );
   }
   if (filter.exactMode) {
@@ -85,6 +87,10 @@ export function nativeCatalogUnavailable(error: unknown): boolean {
   const code = 'code' in error ? error.code : undefined;
   return (
     code === 'ERR_DLOPEN_FAILED' ||
+    (code === 'MODULE_NOT_FOUND' &&
+      /^Cannot find module '[^\r\n']*[/\\]better-sqlite3[/\\]build[/\\]Release[/\\]better_sqlite3\.node'/u.test(
+        error.message,
+      )) ||
     (code === 'ERR_MODULE_NOT_FOUND' && error.message.includes('better-sqlite3')) ||
     error.message.includes('Could not locate the bindings file') ||
     (error.cause !== undefined && nativeCatalogUnavailable(error.cause))
@@ -115,7 +121,7 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
     fts: ['search'],
     ftsTokenizer: 'trigram',
     indexes: [
-      { columns: ['code', 'db', 'generation'] },
+      { name: CODE_INDEX, columns: ['code', 'db', 'generation'] },
       { columns: ['db', 'generation', 'frequency', 'ordinal'] },
       { columns: ['db', 'generation', 'ordinal'] },
     ],

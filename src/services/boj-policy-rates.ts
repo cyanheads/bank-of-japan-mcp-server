@@ -79,11 +79,7 @@ async function latestRates(
 ) {
   const codes = POLICY_SERIES.filter((row) => row.db === db).map((row) => row.code);
   const recent = await loadRates(db, codes, frequency, signal, startDate);
-  if (
-    recent.length === codes.length &&
-    recent.every((s) => s.observations.some((p) => p.value !== null))
-  )
-    return recent;
+  if (recent.every((s) => s.observations.some((p) => p.value !== null))) return recent;
   return loadRates(db, codes, frequency, signal);
 }
 

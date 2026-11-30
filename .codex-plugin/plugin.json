@@ -3,22 +3,41 @@
   "version": "0.1.0",
   "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/bank-of-japan-mcp-server#readme",
   "repository": "https://github.com/cyanheads/bank-of-japan-mcp-server",
   "license": "Apache-2.0",
-  "keywords": ["mcp", "mcp-server", "model-context-protocol", "bank-of-japan", "japan", "economic-data", "time-series", "tankan", "monetary-policy", "ai-agents", "ai-tools", "typescript", "cyanheads"],
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "bank-of-japan",
+    "japan",
+    "economic-data",
+    "time-series",
+    "tankan",
+    "monetary-policy",
+    "ai-agents",
+    "ai-tools",
+    "typescript",
+    "bun",
+    "stdio",
+    "streamable-http",
+    "cyanheads"
+  ],
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "bank-of-japan-mcp-server",
     "shortDescription": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Search Bank of Japan statistical series by English or Japanese name or by series code. Retrieve observations by code or database branch, select Tankan survey series by industry and firm size, and look up realized overnight call rates and changes to the basic discount and loan rate. Larger observation windows can be staged as DuckDB tables for SQL. Results include BOJ source attribution. No API key is required.",
     "developerName": "cyanheads",
     "category": "finance",
-    "capabilities": ["Read"],
+    "capabilities": [
+      "Read"
+    ],
     "websiteURL": "https://github.com/cyanheads/bank-of-japan-mcp-server#readme",
     "defaultPrompt": []
   }
