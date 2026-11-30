@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "bank-of-japan-mcp-server",
+  "version": "0.1.0",
+  "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
+  "author": {
+    "name": "Casey Hand",
+    "email": "casey@caseyjhand.com",
+    "url": "https://caseyjhand.com"
+  },
+  "homepage": "https://github.com/cyanheads/bank-of-japan-mcp-server#readme",
+  "repository": "https://github.com/cyanheads/bank-of-japan-mcp-server",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "bank-of-japan", "japan", "economic-data", "time-series", "tankan", "monetary-policy", "ai-agents", "ai-tools", "typescript", "cyanheads"],
+  "mcpServers": {
+    "bank-of-japan-mcp-server": {
+      "command": "npx",
+      "args": ["-y", "@cyanheads/bank-of-japan-mcp-server"],
+      "env": {
+        "MCP_TRANSPORT_TYPE": "stdio"
+      }
+    }
+  }
+}
