@@ -1,6 +1,6 @@
 # bank-of-japan-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 20:50:48
+Generated on: 2026-11-30 21:07:32
 
 ```text
 bank-of-japan-mcp-server/
@@ -25,6 +25,7 @@ bank-of-japan-mcp-server/
 │   └── settings.json
 ├── changelog/
 │   ├── 0.1.x/
+│   ├── 0.2.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
