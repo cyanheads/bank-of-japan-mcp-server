@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-01 · ⚠️ Breaking
+
+Find Bank of Japan series by code fragment, reuse branch paths, and recover unavailable Tankan selections with published selector combinations.
+
 ## [0.2.0](changelog/0.2.x/0.2.0.md) — 2026-11-30
 
 Carry qualified series codes from discovery to SQL, with Tankan recovery hints and a Bank of Japan caller guide.

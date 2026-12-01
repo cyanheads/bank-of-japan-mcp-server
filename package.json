@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/bank-of-japan-mcp-server",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mcpName": "io.github.cyanheads/bank-of-japan-mcp-server",
   "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
   "type": "module",
