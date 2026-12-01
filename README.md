@@ -19,11 +19,17 @@
 
 </div>
 
+<div align="center">
+
+**Public Hosted Server:** [https://bank-of-japan.caseyjhand.com/mcp](https://bank-of-japan.caseyjhand.com/mcp)
+
+</div>
+
 ---
 
 ## Overview
 
-Statistics from the Bank of Japan's Time-Series Data Search, across all 50 of its databases. Search series metadata in English or Japanese, pull observations at each series' published frequency, select Tankan survey series by industry and firm size, and read realized overnight call rates alongside the basic discount and loan rate. Large observation windows can be staged as DuckDB tables and queried with SQL. Runs as a stdio process or a local Streamable HTTP server, with no API key.
+Statistics from the Bank of Japan's Time-Series Data Search, across all 50 of its databases. Search series metadata in English or Japanese, pull observations at each series' published frequency, select Tankan survey series by industry and firm size, and read realized overnight call rates alongside the basic discount and loan rate. Large observation windows can be staged as DuckDB tables and queried with SQL. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above, with no API key.
 
 ### Tools
 
@@ -44,7 +50,7 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 ### `boj_search_series` <sub>tool</sub>
 
-- `query` matches a series code or requires every word to appear in the English or Japanese metadata; filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
+- Each word in `query` can match part of a series code or its English or Japanese metadata. An exact bare code ranks first. Filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
 - Pass a returned `qualified_code`, such as `FM08'FXERD01`, directly to `boj_get_series_observations`. Both tools accept the typographic separators `’` and `＇` in qualified codes.
 - Unscoped searches leave out the Tankan database (`CO`) and report its matches in `excluded_co_matches`; set `db: "CO"` to search it, or use `boj_get_tankan`
 - On a cold catalog, a `db`-scoped search loads only that database, while an unscoped search returns `status: "catalog_loading"` with the `ready` and `missing` databases until they finish. `stale` lists databases answered from an older catalog generation
@@ -54,7 +60,7 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 ### `boj_get_series_observations` <sub>tool</sub>
 
 - Exactly one of `codes` (bare or qualified `DB'CODE` identifiers; the first 250 unique are resolved and the rest returned in `unprocessed_codes`) or `branch` (`db`, `layer` path, and `frequency` from `boj_list_reference`). Codes the catalog lacks land in `not_found`; a bare code shared by several databases fails as `ambiguous_code` with its qualified candidates
-- `start_date` / `end_date` take `YYYY`, `YYYY-Hn`, `YYYY-Qn`, `YYYY-MM`, or `YYYY-MM-DD`, and periods come back in each series' native frequency and calendar convention. `series_limit` sets series per roster page (default 1, cap 250) and `limit` the newest observations returned per series (default 25, cap 1,000)
+- `start_date` / `end_date` take `YYYY`, `YYYY-Hn`, `YYYY-Qn`, `YYYY-MM`, or `YYYY-MM-DD`, including lowercase `q` and `h`. Returned periods use each series' native frequency and calendar convention. `series_limit` sets series per roster page (default 1, cap 250) and `limit` the newest observations returned per series (default 25, cap 1,000)
 - A long collection returns `status: "collecting"` and a `cursor` to resend with the same inputs. DuckDB automatically stages a finished roster page when it overflows the inline preview. Set `stage: true` to stage a smaller window for SQL. Pass the returned `staged.canvas_id` to add another table to that canvas.
 - Without DuckDB, use `next_cursor` to read earlier observations inline. Use `next_selection_cursor` to move to the next roster page.
 
@@ -64,13 +70,13 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 - `{}` returns the business conditions DI (item `601`) for large manufacturers and nonmanufacturers, actual and forecast. `item`, `industries`, `sizes`, `horizons`, `series_type`, `frequency`, `aggregation`, and `detail_item` take BOJ codes or the published labels from `boj_list_reference` topic `tankan_codes`
 - Same date window, cursors, and staging as `boj_get_series_observations`, with `series_limit` defaulting to 4 (cap 25); each series carries its decoded `dimensions`
-- Each `unavailable` combination lists available frequencies. Check `discontinuedFrequencies` for historical coverage and `availableSeriesTypes` for alternatives at the requested frequency. For example, the predicted USD/JPY survey rate uses series type `D` (Average). Set `include_discontinued: true` to include discontinued series.
+- For an unavailable selection, use a complete `aggregation`, `frequency`, and `series_type` tuple from `availableCombinations`. `availableAggregations` lists choices when changing aggregation alone resolves the selection. Check `discontinuedFrequencies` for historical coverage and `availableSeriesTypes` for alternatives at the requested frequency. For example, the predicted USD/JPY survey rate uses series type `D` (Average). Set `include_discontinued: true` to include discontinued series.
 
 ---
 
 ### `boj_get_policy_rates` <sub>tool</sub>
 
-- The latest daily uncollateralized overnight call rate (average, high, low), the latest monthly average, and the latest basic discount and loan rate, each at its own latest date
+- The latest daily uncollateralized overnight call rate (average, high, low), the latest monthly average, and the latest basic discount and loan rate, each with its own latest date and `qualified_code` for observation lookup
 - Basic-rate changes newest first, with the first observed rate as `baseline`; up to 100 per page (default 25), continued with `next_cursor`. Reads BOJ directly, so it answers before the catalog has loaded
 
 ---
@@ -78,7 +84,7 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 ### `boj_list_reference` <sub>tool</sub>
 
 - `topic`: `databases` (codes, names, categories, and per-database catalog status and counts), `layers` (requires `db`; the bilingual hierarchy headers a `branch` is built from), `frequencies`, `tankan_codes` (optional `dimension`), `policy_rates`, `coverage_gaps`, or `attribution`
-- To browse one level below a parent, pass its path, for example `{"topic":"layers","db":"PR01","layer":[1,1]}`. Omit `layer` to page all headers in source order.
+- Each header includes BOJ's five `layer` coordinates and a trimmed `path`. Pass `path` as `layer` to browse its immediate children or as `branch.layer` to retrieve observations. For example, `{"topic":"layers","db":"PR01","layer":[1,1]}` lists the children of `[1,1]`. Omit `layer` to page all headers in source order.
 - Up to 100 entries per page (default 25), continued with `next_cursor`; `db` applies only to `layers` and `dimension` only to `tankan_codes`
 
 ---
@@ -123,7 +129,13 @@ Agent-friendly output:
 
 ## Getting started
 
-Add it to Claude Code:
+Connect to the hosted instance, no install:
+
+```sh
+claude mcp add --transport http bank-of-japan-mcp-server https://bank-of-japan.caseyjhand.com/mcp
+```
+
+Or run it locally:
 
 ```sh
 claude mcp add bank-of-japan-mcp-server -- npx -y @cyanheads/bank-of-japan-mcp-server
@@ -159,6 +171,7 @@ No API key is needed; the package runs on Node.js 24 or later. Setting `BOJ_DATA
 | `LOGS_DIR` | Directory for log files (Node.js only). | `<app-root>/logs` |
 | `STORAGE_PROVIDER_TYPE` | Storage backend: `in-memory`, `filesystem`, `supabase`, `cloudflare-kv/r2/d1`. | `in-memory` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |
+| `MCP_USAGE_REPORTING` | Set `true` to send daily and shutdown summaries of tool-call counts, failure kinds, and latency buckets to `https://telemetry.cyanheads.com/v1/reports`. Set `DO_NOT_TRACK=1` to turn reporting off, or set `MCP_USAGE_REPORTING_ENDPOINT` to use a different receiver. | `false` |
 
 See [`.env.example`](./.env.example) for every server setting and the common framework overrides.
 

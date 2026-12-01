@@ -115,6 +115,127 @@ it('searches ordinary possessives literally', async () => {
   });
 });
 
+it('paginates exact bare codes ahead of earlier metadata matches', async () => {
+  publishedRows = [metadataRow('OTHER', { NAME_OF_TIME_SERIES: 'FXERD' }), metadataRow('FXERD')];
+  const input = { db: 'FM08', query: 'fxerd', limit: 1 };
+  const first = await search(input);
+  expect(first).toMatchObject({ total: 2, series: [{ code: 'FXERD' }], has_more: true });
+  expect(await search({ ...input, cursor: first.next_cursor ?? '' })).toMatchObject({
+    total: 2,
+    series: [{ code: 'OTHER' }],
+    has_more: false,
+  });
+  expect(await search({ ...input, query: "FM08'FXERD" })).toMatchObject({
+    total: 1,
+    series: [{ code: 'FXERD' }],
+  });
+});
+
+it.each(['SQLite', 'portable'])(
+  'finds code fragments in a reopened %s catalog',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Native binding could not load.'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('FXERD01'),
+      metadataRow('OTHER', { NAME_OF_TIME_SERIES: 'FXERD exchange rate' }),
+      metadataRow('FXERD02', { FREQUENCY: 'WEEKLY(FRIDAY)' }),
+      metadataRow('FXERD37', { NAME_OF_TIME_SERIES: '(Discontinued) series' }),
+      metadataRow('PRCG20_XERD_S'),
+    ];
+    await search({ db: 'FM08' });
+    await closeCatalog();
+    const input = { db: 'FM08', query: 'ＦＸＥＲＤ exchange', limit: 1 };
+    const first = await search(input);
+    expect(first).toMatchObject({ total: 3, series: [{ code: 'FXERD01' }], has_more: true });
+    const second = await search({ ...input, cursor: first.next_cursor ?? '' });
+    expect(second).toMatchObject({ total: 3, series: [{ code: 'OTHER' }], has_more: true });
+    expect(await search({ ...input, cursor: second.next_cursor ?? '' })).toMatchObject({
+      total: 3,
+      series: [{ code: 'FXERD02' }],
+      has_more: false,
+    });
+    const [version, selection, generation] = JSON.parse(
+      Buffer.from(first.next_cursor ?? '', 'base64url').toString(),
+    );
+    const pastEnd = Buffer.from(JSON.stringify([version, selection, generation, 3])).toString(
+      'base64url',
+    );
+    expect(await search({ ...input, cursor: pastEnd })).toMatchObject({
+      total: 3,
+      series: [],
+      next_cursor: null,
+    });
+    expect(await search({ db: 'FM08', query: 'xerd', frequency: 'M', limit: 101 })).toMatchObject({
+      total: 3,
+      series: [{ code: 'FXERD01' }, { code: 'OTHER' }, { code: 'PRCG20_XERD_S' }],
+      notice: expect.stringContaining('applied 100'),
+    });
+    expect(await search({ db: 'FM08', query: '20_xerd' })).toMatchObject({
+      total: 1,
+      series: [{ code: 'PRCG20_XERD_S' }],
+    });
+    expect(await search({ db: 'FM08', query: "FM08'FXERD" })).toMatchObject({
+      total: 0,
+      series: [],
+    });
+    expect(fetched).toEqual(['FM08']);
+  },
+);
+
+it('suggests including discontinued series only on an empty active-only result', async () => {
+  publishedRows = [metadataRow('FXERD37', { NAME_OF_TIME_SERIES: '(Discontinued) series' })];
+  const input = { query: "FM08'FXERD37" };
+  expect(await search(input)).toMatchObject({
+    total: 0,
+    hint: expect.stringContaining('active_only: false'),
+  });
+  const all = await search({ ...input, active_only: false });
+  expect(all).toMatchObject({ total: 1, series: [{ code: 'FXERD37', discontinued: true }] });
+  expect(all.hint).toBeUndefined();
+  const missing = await search({ query: "FM08'UNKNOWN", active_only: false });
+  expect(missing).toMatchObject({
+    total: 0,
+    hint: expect.stringContaining('Try fewer search words'),
+  });
+  expect(missing.hint).not.toContain('active_only');
+  expect(fetched).toEqual(['FM08']);
+});
+
+it('continues a pre-upgrade text cursor with its original match set', async () => {
+  publishedRows = [
+    metadataRow('TEXT-A', { NAME_OF_TIME_SERIES: 'FXERD exchange' }),
+    metadataRow('FXERD01'),
+    metadataRow('TEXT-B', { NAME_OF_TIME_SERIES: 'FXERD exchange' }),
+    metadataRow('TEXT-C', { NAME_OF_TIME_SERIES: 'FXERD exchange' }),
+  ];
+  const browse = await search({ db: 'FM08', limit: 1 });
+  const [version, , generation] = JSON.parse(
+    Buffer.from(browse.next_cursor ?? '', 'base64url').toString(),
+  );
+  const query = 'FXERD exchange';
+  const oldSelection = fingerprint(['search', query, 'FM08', undefined, true, 1]);
+  const legacyCursor = Buffer.from(JSON.stringify([version, oldSelection, generation, 1])).toString(
+    'base64url',
+  );
+  const input = { db: 'FM08', query, limit: 1 };
+  const legacyPage = await search({ ...input, cursor: legacyCursor });
+  expect(legacyPage).toMatchObject({ total: 3, series: [{ code: 'TEXT-B' }], has_more: true });
+  expect(await search({ ...input, cursor: legacyPage.next_cursor ?? '' })).toMatchObject({
+    total: 3,
+    series: [{ code: 'TEXT-C' }],
+    next_cursor: null,
+  });
+  const newPage = await search(input);
+  expect(newPage).toMatchObject({ total: 4, series: [{ code: 'TEXT-A' }], has_more: true });
+  expect(await search({ ...input, cursor: newPage.next_cursor ?? '' })).toMatchObject({
+    total: 4,
+    series: [{ code: 'FXERD01' }],
+  });
+});
+
 it('shares qualified search cursors across separators and recognizes CO', async () => {
   publishedRows = [metadataRow('USD', { LAYER2: 1 }), metadataRow('USD', { LAYER2: 2 })];
   const first = await search({ query: "CO'USD", limit: 1 });
@@ -346,11 +467,73 @@ it('seeks by code for the first active occurrence on a reopened catalog', async 
   }
 });
 
+it('looks up branch-page payloads by roster ordinal and generation', async () => {
+  publishedRows = [
+    metadataRow('B', { LAYER3: 1 }),
+    metadataRow('A', { LAYER3: 2 }),
+    metadataRow('B', { LAYER3: 3 }),
+    metadataRow('C', { LAYER3: 4 }),
+  ];
+  const signal = new AbortController().signal;
+  const inspect = vi.fn((handle: SqliteHandle) => vi.spyOn(handle, 'prepare'));
+  nativeDriver.inspect = inspect;
+  const sqlite = await createSqliteCatalog(directory);
+  const portable = createFlatCatalog(directory);
+  try {
+    await sqlite.replace('FM08', signal, false);
+    await portable.replace('FM08', signal, false);
+    const generation = await sqlite.generation('FM08');
+    const flatGeneration = await portable.generation('FM08');
+    const handle = inspect.mock.calls[0]?.[0];
+    if (!handle || !generation || !flatGeneration) throw new Error('Expected both catalogs.');
+    handle
+      .prepare(
+        "INSERT INTO catalog (id, db, generation, code, ordinal) VALUES ('stale', 'FM08', 'old', 'A', 2)",
+      )
+      .run();
+    const page = await sqlite.branch(generation, [1, 2], 'M', 2, 1, signal);
+    expect(page).toMatchObject({
+      exists: true,
+      total: 4,
+      selectedTotal: 3,
+      availableFrequencies: ['M'],
+      hasRepeatedSeries: true,
+      rows: [
+        { code: 'A', ordinal: 2 },
+        { code: 'C', ordinal: 4 },
+      ],
+    });
+    expect(page).toEqual(await portable.branch(flatGeneration, [1, 2], 'M', 2, 1, signal));
+    expect(await sqlite.branch(generation, [1, 2], 'M', 2, 3, signal)).toMatchObject({
+      rows: [],
+      selectedTotal: 3,
+    });
+    const [sql] =
+      vi.mocked(handle.prepare).mock.calls.find(([query]) => query.includes('row.payload')) ?? [];
+    if (!sql) throw new Error('Expected a roster payload query.');
+    const details = handle
+      .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all('FM08', generation.id, 'M', 1, 2, 2, 1, 'FM08', generation.id)
+      .map(({ detail }) => detail);
+    expect(details).toContain('MATERIALIZE roster');
+    expect(details).toContainEqual(
+      expect.stringContaining(
+        'SEARCH row USING INDEX catalog_db_generation_ordinal_idx (db=? AND generation=? AND ordinal=?)',
+      ),
+    );
+  } finally {
+    await sqlite.close();
+    await portable.close();
+  }
+});
+
 it('serves the previous generation during a failed refresh and invalidates its cursor after replacement', async () => {
-  const first = await search({ db: 'FM08', limit: 1 });
+  const input = { db: 'FM08', query: 'exchange', limit: 1 };
+  const first = await search(input);
+  expect(first.next_cursor).toEqual(expect.any(String));
   vi.setSystemTime(new Date('2026-12-01T00:00:00Z'));
   failExport = true;
-  expect(await search({ db: 'FM08', limit: 1 })).toMatchObject({
+  expect(await search(input)).toMatchObject({
     status: 'ready',
     total: 3,
     stale: [{ db: 'FM08', ageMs: 86_400_000 }],
@@ -359,7 +542,7 @@ it('serves the previous generation during a failed refresh and invalidates its c
   await expect(
     getCatalog().resolveCodes(["FM08'USD"], signal, { refresh: true }),
   ).rejects.toThrow();
-  expect((await search({ db: 'FM08', limit: 1 })).next_cursor).toBe(first.next_cursor);
+  expect((await search(input)).next_cursor).toBe(first.next_cursor);
   await expect(
     getCatalog().resolveCodes(["FM08'USD"], signal, { refresh: true }),
   ).rejects.toThrow();
@@ -375,12 +558,51 @@ it('serves the previous generation during a failed refresh and invalidates its c
   });
   expectToolError(
     await runToolContract(bojSearchSeries, {
-      db: 'FM08',
-      limit: 1,
+      ...input,
       cursor: first.next_cursor ?? '',
     }),
-    'invalid_cursor',
+    'cursor_expired',
+    'without a cursor',
   );
+  for (const changed of [
+    { ...input, cursor: 'invalid!' },
+    { ...input, limit: 2, cursor: first.next_cursor ?? '' },
+  ]) {
+    expectToolError(await runToolContract(bojSearchSeries, changed), 'invalid_cursor');
+  }
+});
+
+it('expires reference cursors when the catalog changes before checking the parent', async () => {
+  publishedRows = [
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Parent' }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Child 1', LAYER3: 1 }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Child 2', LAYER3: 2 }),
+  ];
+  const layers = { topic: 'layers' as const, db: 'FM08', layer: [1, 2], limit: 1 };
+  const databases = { topic: 'databases' as const, limit: 1 };
+  const cursors = [];
+  for (const input of [layers, databases]) {
+    const result = resultPayload(
+      await runToolContract(bojListReference, input),
+      bojListReference.output.parse,
+    );
+    expect(result.has_more).toBe(true);
+    cursors.push(result.next_cursor ?? '');
+  }
+  publishedRows = [metadataRow('USD', { LAYER2: 9 })];
+  const signal = new AbortController().signal;
+  await getCatalog().resolveCodes(["FM08'USD"], signal, { refresh: true });
+  expectToolError(
+    await runToolContract(bojListReference, { ...layers, cursor: cursors[0] }),
+    'cursor_expired',
+    'without a cursor',
+  );
+  expectToolError(
+    await runToolContract(bojListReference, { ...databases, cursor: cursors[1] }),
+    'cursor_expired',
+    'without a cursor',
+  );
+  expectToolError(await runToolContract(bojListReference, layers), 'unknown_branch', 'path');
 });
 
 it('reports an unavailable database when no validated publication exists', async () => {
@@ -461,6 +683,7 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
     metadataRow('', { NAME_OF_TIME_SERIES: 'Child 4', LAYER3: 4 }),
     metadataRow('', { NAME_OF_TIME_SERIES: 'Grandchild', LAYER3: 4, LAYER4: 2 }),
     metadataRow('', { NAME_OF_TIME_SERIES: 'Child 1', LAYER3: 1 }),
+    metadataRow('', { NAME_OF_TIME_SERIES: 'Deep leaf', LAYER3: 1, LAYER4: 3, LAYER5: 7 }),
     metadataRow('SERIES', { LAYER3: 2 }),
     ...Array.from({ length: 101 }, (_, i) =>
       metadataRow('', { NAME_OF_TIME_SERIES: `Other child ${i + 1}`, LAYER2: 3, LAYER3: i + 1 }),
@@ -472,7 +695,7 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
   const first = await read({ ...input, layer: '1, 2' });
   expect(first).toMatchObject({
     total: 2,
-    layers: [{ name: 'Child 4', layer: [1, 2, 4, 0, 0] }],
+    layers: [{ name: 'Child 4', layer: [1, 2, 4, 0, 0], path: [1, 2, 4] }],
     has_more: true,
   });
   const cursor = first.next_cursor ?? '';
@@ -481,7 +704,7 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
     layers: [{ name: 'Child 1', layer: [1, 2, 1, 0, 0] }],
     next_cursor: null,
   });
-  expect(await read({ ...input, layer: [1, 2, 4] })).toMatchObject({
+  expect(await read({ ...input, layer: first.layers?.[0]?.path })).toMatchObject({
     total: 1,
     layers: [{ name: 'Grandchild', layer: [1, 2, 4, 2, 0] }],
   });
@@ -501,13 +724,21 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
   });
   for (const layer of [
     [1, 2, 4, 2],
-    [1, 2, 4, 2, 9],
+    [1, 2, 1, 3, 7],
   ]) {
     expect(await read({ ...input, layer })).toMatchObject({
       total: 0,
       layers: [],
       next_cursor: null,
+      hint: expect.stringContaining('boj_get_series_observations'),
     });
+  }
+  for (const layer of [[999], [1, 2, 4, 2, 9]]) {
+    expectToolError(
+      await runToolContract(bojListReference, { ...input, layer }),
+      'unknown_branch',
+      'path',
+    );
   }
   for (const layer of [undefined, [1, 3]]) {
     expectToolError(

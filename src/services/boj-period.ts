@@ -66,8 +66,14 @@ export function parsePeriod(raw: string | number, frequency: NativeFrequency): s
   throw new RangeError(`Invalid BOJ ${frequency} period: ${text}`);
 }
 
+const boundSyntax = /(\d{4})(?:-(?:(\d{2})(?:-(\d{2}))?|[Qq]([1-4])|[Hh]([1-2])))?/;
+const boundMatcher = new RegExp(`^${boundSyntax.source}$`);
+
+/** JSON Schema syntax for raw bounds, including the padding and blanks the tools normalize. */
+export const dateBoundPattern = `^\\s*(?:${boundSyntax.source})?\\s*$`;
+
 function bound(value: string, frequency: BranchFrequency, end: boolean) {
-  const match = /^(\d{4})(?:-(?:(\d{2})(?:-(\d{2}))?|Q([1-4])|H([1-2])))?$/.exec(value);
+  const match = boundMatcher.exec(value);
   if (!match) {
     throw validationError(`Invalid BOJ date bound ${value}.`, { reason: 'invalid_period' });
   }

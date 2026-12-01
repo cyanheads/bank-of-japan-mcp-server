@@ -7,7 +7,7 @@ import { BOJ_DATABASES } from '@/services/boj-databases.js';
 import { runBojObservations } from '@/services/boj-observations.js';
 import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
-import { observationFields, observationOutput } from '../boj-observation-schemas.js';
+import { observationFields, seriesObservationOutput } from '../boj-observation-schemas.js';
 import { FREQUENCY_CODES, frequencyAlias } from '../boj-schemas.js';
 
 const codesSchema = z
@@ -73,7 +73,7 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       ({ branch, codes }) => Boolean(branch) !== Boolean(codes),
       'Supply exactly one of codes or branch.',
     ),
-  output: observationOutput,
+  output: seriesObservationOutput,
   errors: [
     {
       reason: 'cursor_expired',
@@ -109,6 +109,27 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Collecting the observation window would exceed available temporary storage.',
       recovery: observationCapacityRecovery,
+    },
+    {
+      reason: 'canvas_not_found',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The canvas has expired or does not exist.',
+      recovery: 'Verify the canvas ID or repeat the original call to stage a fresh window.',
+    },
+    {
+      reason: 'invalid_code',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A series identifier has invalid syntax.',
+      recovery: "Supply each bare code or qualified DB'CODE identifier as a separate array entry.",
+    },
+    {
+      reason: 'invalid_layer',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The branch starts with a wildcard or contains an unsafe integer.',
+      recovery:
+        'Start with a positive integer and use positive safe integers or wildcards after it.',
     },
     {
       reason: 'invalid_database',
@@ -180,7 +201,8 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       layer[0] === '*' ||
       layer.some((position) => typeof position === 'number' && !Number.isSafeInteger(position))
     )
-      throw validationError(
+      throw ctx.fail(
+        'invalid_layer',
         'Start the layer path with a positive integer. Other positions accept positive integers or wildcards.',
       );
     const selector = { db, layer, frequency };

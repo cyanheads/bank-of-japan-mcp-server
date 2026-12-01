@@ -33,7 +33,14 @@ const aliases: Partial<Record<TankanDimension, Record<string, string>>> = {
     'answer shares': 'F',
   },
   aggregation: { simple: 'F', 'simple aggregate': 'F', 'population estimate': 'G' },
-  frequency: { q: 'CQ', quarterly: 'CQ', 'fiscal half': 'FH', 'fiscal year': 'FY' },
+  frequency: {
+    q: 'CQ',
+    quarterly: 'CQ',
+    'fiscal half': 'FH',
+    'fiscal year': 'FY',
+    'semiannual(sep)': 'FH',
+    'annual(mar)': 'FY',
+  },
   horizon: { actual: '0', march: '5', june: '4', september: '3', december: '2' },
   industry: { manufacturers: '1000', nonmanufacturers: '2000', nonmanufacturing: '2000' },
 };
@@ -82,10 +89,29 @@ const decoded = z
   })
   .describe('Decoded BOJ Tankan series code.');
 
-function tankanRecovery(unavailable: readonly TankanUnavailable[], includeDiscontinued: boolean) {
+function tankanRecovery(
+  unavailable: readonly TankanUnavailable[],
+  selection: { aggregation: string; frequency: string; includeDiscontinued: boolean },
+) {
   const discontinued =
-    !includeDiscontinued &&
+    !selection.includeDiscontinued &&
     unavailable.some(({ discontinuedFrequencies }) => discontinuedFrequencies.length > 0);
+  const aggregations = unavailable[0]?.availableAggregations.filter((aggregation) =>
+    unavailable.every(({ availableAggregations }) => availableAggregations.includes(aggregation)),
+  );
+  if (aggregations?.length)
+    return `Set aggregation to ${aggregations.join(' or ')} to use the requested frequency and series type.`;
+  const needsTuple = unavailable.some(({ availableCombinations }) =>
+    availableCombinations.some(
+      ({ aggregation, frequency }) =>
+        aggregation !== selection.aggregation || frequency !== selection.frequency,
+    ),
+  );
+  if (needsTuple) {
+    return discontinued
+      ? 'Choose a tuple from availableCombinations for each unavailable combination, or use include_discontinued with a listed discontinued frequency.'
+      : 'Choose an aggregation, frequency, and series_type tuple from availableCombinations for each unavailable combination.';
+  }
   const alternatives = new Set(
     unavailable.flatMap(({ availableSeriesTypes }) => availableSeriesTypes),
   );
@@ -133,7 +159,7 @@ export const bojGetTankan = tool('boj_get_tankan', {
       'Series type, e.g. DI, level, or a published code. Defaults to G (DI).',
     ),
     frequency: optionalText(
-      'Quarterly (Q or CQ), fiscal half (FH), or fiscal year (FY). Defaults to Q.',
+      'Quarterly (Q or CQ), fiscal half (FH or SEMIANNUAL(SEP)), or fiscal year (FY or ANNUAL(MAR)). Defaults to Q.',
     ),
     aggregation: optionalText('Simple aggregate (F, default) or population estimate (G).'),
     detail_item: optionalText('Three-digit detail item code, default 000.'),
@@ -143,6 +169,43 @@ export const bojGetTankan = tool('boj_get_tankan', {
       .describe('Include series marked discontinued.'),
   }),
   output: observationOutput.extend({
+    unavailable: z
+      .array(
+        z
+          .object({
+            industry: z.string().describe('Requested industry code.'),
+            size: z.string().describe('Requested size code.'),
+            horizon: z.string().describe('Requested actual or forecast code.'),
+            availableAggregations: z
+              .array(z.string().describe('Aggregation code.'))
+              .describe('Other aggregations at the requested frequency and type.'),
+            availableCombinations: z
+              .array(
+                z
+                  .object({
+                    aggregation: z.string().describe('Aggregation code.'),
+                    frequency: z.string().describe('Native frequency.'),
+                    series_type: z.string().describe('Series type code.'),
+                  })
+                  .describe('Selectable combination.'),
+              )
+              .describe('Published combinations allowed by the discontinued policy.'),
+            availableFrequencies: z
+              .array(z.string().describe('Native frequency.'))
+              .describe('Available frequencies with other dimensions fixed.'),
+            discontinuedFrequencies: z
+              .array(z.string().describe('Native frequency.'))
+              .describe('Frequencies where the requested type exists only as discontinued.'),
+            availableSeriesTypes: z
+              .array(z.string().describe('Series type code.'))
+              .describe(
+                'Types at the requested aggregation and frequency allowed by the discontinued policy.',
+              ),
+          })
+          .describe('Unavailable Tankan combination.'),
+      )
+      .optional()
+      .describe('Requested Tankan combinations absent at the selected frequency.'),
     series: z
       .array(
         observationSeries
@@ -189,6 +252,13 @@ export const bojGetTankan = tool('boj_get_tankan', {
       recovery: observationCapacityRecovery,
     },
     {
+      reason: 'canvas_not_found',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The canvas has expired or does not exist.',
+      recovery: 'Verify the canvas ID or repeat the original call to stage a fresh window.',
+    },
+    {
       reason: 'invalid_tankan_dimension',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -231,7 +301,7 @@ export const bojGetTankan = tool('boj_get_tankan', {
     if (!('series' in result)) return result;
     const hint =
       result.series_total === 0 && !result.hint && result.unavailable
-        ? tankanRecovery(result.unavailable, dim.includeDiscontinued)
+        ? tankanRecovery(result.unavailable, dim)
         : undefined;
     return {
       ...result,

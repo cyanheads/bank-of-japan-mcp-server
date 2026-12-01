@@ -55,6 +55,7 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'boj-staging-test-'));
   vi.stubEnv('BOJ_CATALOG_DIR', directory);
   resetConfig();
+  vi.spyOn(Date, 'now');
   canvas = createCanvasService(
     parseConfig({
       CANVAS_PROVIDER_TYPE: 'duckdb',
@@ -111,6 +112,41 @@ async function observe(input: ObservationCall) {
   expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(true);
   return resultPayload(result, bojGetSeriesObservations.output.parse);
 }
+
+it('rejects missing, expired and foreign canvases before any BOJ request', async () => {
+  const fetchCalls = vi.spyOn(globalThis, 'fetch');
+  if (!canvas) throw new Error('Expected native DuckDB canvas.');
+  const expired = await canvas.acquire(undefined, createMockContext(context));
+  const foreign = await canvas.acquire(undefined, createMockContext({ tenantId: 'foreign' }));
+  const expectMissing = async (canvas_id: string) => {
+    expectToolError(
+      await runToolContract(bojGetSeriesObservations, { ...monthly, canvas_id }, options),
+      'canvas_not_found',
+      'canvas_id',
+    );
+    expectToolError(
+      await runToolContract(bojGetTankan, { ...tankan, canvas_id }, options),
+      'canvas_not_found',
+      'canvas_id',
+    );
+  };
+  await expectMissing('0000000000');
+  await expectMissing(foreign.canvasId);
+  vi.mocked(Date.now).mockReturnValue(Date.parse(expired.expiresAt));
+  await expectMissing(expired.canvasId);
+  expect(fetchCalls).not.toHaveBeenCalled();
+  for (const tool of [bojGetSeriesObservations, bojGetTankan])
+    expect(tool.errors).toContainEqual(expect.objectContaining({ reason: 'canvas_not_found' }));
+});
+
+it('keeps inline results with an explicit ID when the canvas provider is disabled', async () => {
+  setBojCanvas(undefined);
+  expect(await observe({ ...monthly, canvas_id: '0000000000' })).toMatchObject({
+    status: 'ready',
+    returned_count: 2,
+    canvas_hint: expect.stringContaining('CANVAS_PROVIDER_TYPE=duckdb'),
+  });
+});
 
 it('keeps inline windows inline and uses canvas on overflow or when given a canvas ID', async () => {
   const inline = await observe(monthly);

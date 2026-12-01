@@ -51,3 +51,33 @@ it('names the year range only when a well-formed bound falls outside it', () => 
   expect(() => dateWindow('D', '20261101')).not.toThrow('1850');
   expect(() => dateWindow('D', '2051')).toThrow('outside the supported years 1850 to 2050');
 });
+
+it('uses calendar quarters and fiscal halves on both sides of a date window', () => {
+  expect(dateWindow('Q', '2026-Q1', '2026-Q2')).toEqual({
+    startDate: '202601',
+    startPeriod: '2026-Q1',
+    endDate: '202602',
+    endPeriod: '2026-Q2',
+  });
+  expect(dateWindow('FH', '2026-H1', '2026-H2')).toEqual({
+    startDate: '202601',
+    startPeriod: '2026-H1',
+    endDate: '202602',
+    endPeriod: '2026-H2',
+  });
+});
+
+it.each([
+  ['Q', '2026-q1', '2026-q2', '202601', '202602', '2026-Q1', '2026-Q2'],
+  ['FH', '2026-h1', '2026-h2', '202601', '202602', '2026-H1', '2026-H2'],
+] as const)(
+  'accepts lowercase bounds for %s',
+  (frequency, start, end, startDate, endDate, startPeriod, endPeriod) => {
+    expect(dateWindow(frequency, start, end)).toEqual({
+      startDate,
+      endDate,
+      startPeriod,
+      endPeriod,
+    });
+  },
+);

@@ -5,7 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { normalizeQualifiedCode } from '@/services/boj-catalog.js';
-import { qualifiedCode } from '@/services/boj-catalog-model.js';
+import { generationChanged, qualifiedCode } from '@/services/boj-catalog-model.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import {
   checkGeneration,
@@ -27,13 +27,15 @@ import {
   staleSchema,
 } from '../boj-schemas.js';
 
+const CODE_FRAGMENT_GENERATION = 'code-fragments:';
+
 export const bojSearchSeries = tool('boj_search_series', {
   description:
     'Find BOJ series by code or English and Japanese keywords. Select database CO to search Tankan. Pass qualified_code to boj_get_series_observations.',
   annotations: readAnnotations,
   input: z.object({
     query: optionalText(
-      "Bare code, qualified DB'CODE identifier or literal search words. All words must match.",
+      "Bare code, qualified DB'CODE identifier or literal search words. Each word must match the code or bilingual metadata.",
     ),
     db: optionalText('BOJ database code, such as FM08 for foreign exchange.'),
     frequency: optionalText(
@@ -85,14 +87,14 @@ export const bojSearchSeries = tool('boj_search_series', {
       reason: 'invalid_cursor',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The cursor differs from this request or source revision.',
+      when: 'The cursor is malformed or belongs to different search inputs.',
       recovery: 'Restart without the cursor and use the new continuation with the same inputs.',
     },
     {
       reason: 'cursor_expired',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The catalog revision changed or the observation window expired.',
+      when: 'The catalog revision changed since the previous search page.',
       recovery: 'Repeat the original call without a cursor.',
     },
     {
@@ -106,7 +108,8 @@ export const bojSearchSeries = tool('boj_search_series', {
   async handler(input, ctx) {
     const db = databaseCode(input.db),
       frequency = frequencyCode(input.frequency);
-    const query = input.query && (normalizeQualifiedCode(input.query) ?? input.query);
+    const qualified = input.query && normalizeQualifiedCode(input.query);
+    const query = qualified || input.query;
     const limit = Math.min(100, input.limit);
     const selectionKey = (term: string | undefined) =>
       fingerprint(['search', term ?? '', db, frequency, input.active_only, limit]);
@@ -117,12 +120,19 @@ export const bojSearchSeries = tool('boj_search_series', {
         ? selectionKey(input.query)
         : undefined;
     const position = readPosition(input.cursor, selection, legacy);
+    const textQuery = Boolean(query && !qualified);
+    // Keep existing text cursor chains on the match set that produced their offsets.
+    const metadataOnly =
+      textQuery &&
+      position.generation !== undefined &&
+      !position.generation.startsWith(CODE_FRAGMENT_GENERATION);
     const result = await getCatalog().search(
       {
         ...(query && { query }),
         ...(db && { db }),
         ...(frequency && { frequency }),
         activeOnly: input.active_only,
+        metadataOnly,
         limit,
         offset: position.offset,
       },
@@ -144,10 +154,14 @@ export const bojSearchSeries = tool('boj_search_series', {
         stale: [],
         hint: catalogHint(result.status),
       };
-    checkGeneration(position.generation, result.generation);
+    const generation =
+      textQuery && !metadataOnly
+        ? `${CODE_FRAGMENT_GENERATION}${result.generation}`
+        : result.generation;
+    checkGeneration(position.generation, generation, generationChanged);
     const cursor = nextPosition(
       selection,
-      result.generation,
+      generation,
       position.offset + result.rows.length,
       result.total,
     );
@@ -156,6 +170,8 @@ export const bojSearchSeries = tool('boj_search_series', {
       hints.push(
         'Try fewer search words, omit the frequency or browse boj_list_reference with topic layers.',
       );
+    if (!result.total && input.active_only)
+      hints.push('Set active_only: false to include discontinued series.');
     if (!db && (result.excludedCoMatches || result.excludedCoStatus === 'pending'))
       hints.push('Use db CO to include Tankan series or use boj_get_tankan.');
     return {

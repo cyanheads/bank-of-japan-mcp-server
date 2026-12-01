@@ -4,6 +4,7 @@
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { generationChanged, qualifiedCode } from '@/services/boj-catalog-model.js';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import {
   checkGeneration,
@@ -22,6 +23,7 @@ import {
   loadingFields,
   optionalText,
   pageNotice,
+  qualifiedCodeSchema,
   readAnnotations,
   seriesSchema,
   staleSchema,
@@ -86,6 +88,9 @@ const coverage = [
 const item = z
   .object({
     code: z.string().optional().describe('Database, series, frequency or dimension code.'),
+    qualified_code: qualifiedCodeSchema
+      .optional()
+      .describe("Policy-rate DB'CODE accepted by boj_get_series_observations."),
     name: z.string().describe('Published label or reference title.'),
     db: z.string().optional().describe('Database containing a series.'),
     frequency: z.string().optional().describe('Native observation frequency.'),
@@ -151,7 +156,15 @@ export const bojListReference = tool('boj_list_reference', {
     topic: z.enum(topics).describe('Selected reference topic.'),
     entries: z.array(item).describe('Entries in this reference directory.'),
     layers: z
-      .array(seriesSchema)
+      .array(
+        seriesSchema
+          .extend({
+            path: z
+              .array(z.number().int().positive().describe('One-based position.'))
+              .describe('Pass to layer or branch.layer in this database.'),
+          })
+          .describe('BOJ layer header with its published coordinates and selector path.'),
+      )
       .optional()
       .describe('Bilingual layer headers with the five BOJ positions.'),
     total: z.number().nullable().describe('Entry count before pagination, or null while loading.'),
@@ -179,14 +192,14 @@ export const bojListReference = tool('boj_list_reference', {
       reason: 'invalid_cursor',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The cursor differs from this request or source revision.',
+      when: 'The cursor is malformed or belongs to different reference inputs.',
       recovery: 'Restart without the cursor and use the new continuation with the same inputs.',
     },
     {
       reason: 'cursor_expired',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The catalog revision changed or the observation window expired.',
+      when: 'The catalog revision changed since the previous reference page.',
       recovery: 'Repeat the original call without a cursor.',
     },
     {
@@ -194,6 +207,12 @@ export const bojListReference = tool('boj_list_reference', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The layers topic has no database filter.',
       recovery: 'Choose a db code from topic databases and retry layers.',
+    },
+    {
+      reason: 'unknown_branch',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The supplied parent is absent from the database hierarchy.',
+      recovery: 'Omit layer to browse the database and choose a returned path.',
     },
     {
       reason: 'invalid_reference_filter',
@@ -246,7 +265,9 @@ export const bojListReference = tool('boj_list_reference', {
           next_cursor: null,
           hint: catalogHint(result.status),
         };
-      checkGeneration(pos.generation, result.generation);
+      checkGeneration(pos.generation, result.generation, generationChanged);
+      if (result.parentMissing)
+        throw ctx.fail('unknown_branch', 'Unknown BOJ parent layer.', { db, layer: parent });
       const next = nextPosition(
         key,
         result.generation,
@@ -257,7 +278,14 @@ export const bojListReference = tool('boj_list_reference', {
         ...base,
         status: result.status,
         entries: [],
-        layers: result.rows,
+        layers: result.rows.map((row) => ({
+          ...row,
+          path: row.layer.slice(0, row.layer.findLastIndex((position) => position !== 0) + 1),
+        })),
+        ...(parent &&
+          result.total === 0 && {
+            hint: 'This layer has no child headers. Pass its path as branch.layer to boj_get_series_observations with this database and a frequency.',
+          }),
         total: result.total,
         has_more: next !== null,
         truncated: next !== null,
@@ -284,7 +312,11 @@ export const bojListReference = tool('boj_list_reference', {
         ).map(({ label, ...e }) => ({ ...e, name: label }));
         break;
       case 'policy_rates':
-        entries = POLICY_SERIES.map((e) => ({ ...e, description: POLICY_GUIDELINE }));
+        entries = POLICY_SERIES.map((e) => ({
+          ...e,
+          qualified_code: qualifiedCode(e.db, e.code),
+          description: POLICY_GUIDELINE,
+        }));
         break;
       case 'coverage_gaps':
         entries = coverage;
@@ -301,7 +333,7 @@ export const bojListReference = tool('boj_list_reference', {
       default:
         throw ctx.fail('database_required', 'Supply db for the layers topic.');
     }
-    checkGeneration(pos.generation, generation);
+    checkGeneration(pos.generation, generation, generationChanged);
     const rows = entries.slice(pos.offset, pos.offset + limit),
       next = nextPosition(key, generation, pos.offset + rows.length, entries.length);
     return {

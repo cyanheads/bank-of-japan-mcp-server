@@ -8,11 +8,11 @@ import { catalogRowSchema } from '@/services/boj-catalog-model.js';
 import { BOJ_DATABASES } from '@/services/boj-databases.js';
 import { wireFrequency } from '@/services/boj-period.js';
 export const seriesSchema = catalogRowSchema
-  .extend({ publication: z.string().describe('Catalog publication timestamp from BOJ.') })
+  .extend({ publication: z.string().describe('BOJ catalog publication timestamp.') })
   .describe('Bilingual series metadata or layer header as published by BOJ.');
 export const qualifiedCodeSchema = z
   .string()
-  .describe("Database-scoped DB'CODE identifier accepted by boj_get_series_observations.");
+  .describe("DB'CODE identifier for boj_get_series_observations.");
 export const qualifiedSeriesSchema = seriesSchema
   .extend({ qualified_code: qualifiedCodeSchema })
   .describe('Bilingual metadata and identifiers for one BOJ series.');
@@ -21,12 +21,12 @@ export const staleSchema = z
     z
       .object({
         db: z.string().describe('Database code.'),
-        refreshedAt: z.string().describe('Most recent successful refresh in UTC.'),
-        ageMs: z.number().describe('Age of the catalog in milliseconds.'),
+        refreshedAt: z.string().describe('Last successful refresh in UTC.'),
+        ageMs: z.number().describe('Catalog age in milliseconds.'),
       })
-      .describe('Older committed database used for this result.'),
+      .describe('Older committed catalog used in this result.'),
   )
-  .describe('Databases served from an older catalog generation.');
+  .describe('Databases served from older catalog generations.');
 export const optionalText = (description: string) =>
   z
     .preprocess((v) => (typeof v === 'string' ? v.trim() || undefined : v), z.string().optional())
@@ -39,16 +39,16 @@ export const loadingFields = {
   ready: z
     .array(z.string().describe('Database code.'))
     .optional()
-    .describe('Available catalog databases while loading.'),
+    .describe('Catalog databases ready while loading.'),
   missing: z
     .array(z.string().describe('Database code.'))
     .optional()
-    .describe('Catalog databases still needed for this request.'),
+    .describe('Catalog databases still needed.'),
   failed: z
     .array(z.string().describe('Database code.'))
     .optional()
-    .describe('Databases whose catalogs could not be loaded.'),
-  hint: z.string().optional().describe('How to continue discovery or retry the request.'),
+    .describe('Databases whose catalog load failed.'),
+  hint: z.string().optional().describe('How to continue discovery or retry.'),
 };
 export function databaseCode(value: string | undefined) {
   const code = value?.trim().toUpperCase();

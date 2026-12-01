@@ -4,6 +4,7 @@
  */
 
 import { serializationError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { qualifiedCode } from './boj-catalog-model.js';
 import { dataCodePage } from './boj-client.js';
 import { checkGeneration, fingerprint, nextPosition, readPosition } from './boj-pagination.js';
 import type { NativeFrequency } from './boj-period.js';
@@ -127,6 +128,7 @@ export async function getPolicyRates(
     return {
       db,
       code: s.code,
+      qualified_code: qualifiedCode(db, s.code),
       name: s.name,
       frequency: s.frequency,
       unit: s.unit,

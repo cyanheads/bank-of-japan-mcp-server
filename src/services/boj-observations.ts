@@ -7,7 +7,7 @@ import {
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { stageBojWindow } from './boj-canvas.js';
+import { checkBojCanvas, stageBojWindow } from './boj-canvas.js';
 import type {
   CatalogPending,
   CatalogStaleness,
@@ -397,8 +397,8 @@ export async function runBojObservations(
     toolName,
     ctx.tenantId ?? null,
     selector,
-    start,
-    end,
+    start?.toUpperCase(),
+    end?.toUpperCase(),
     includeNulls,
     seriesLimit,
     limit,
@@ -429,17 +429,18 @@ export async function runBojObservations(
       throw invalidCursor('cursor_mismatch');
   }
 
+  const selectionCursor = cursor?.[1] === 'selection' ? cursor : undefined;
+  if (selectionCursor) {
+    const [, , boundFingerprint, , , previousCanvas, nextCanvas, expiresAt] = selectionCursor;
+    if (expiresAt <= Date.now()) throw invalidCursor('cursor_expired');
+    if (
+      boundFingerprint !== requestFingerprint ||
+      (previousCanvas !== (canvasId ?? null) && nextCanvas !== (canvasId ?? null))
+    )
+      throw invalidCursor('cursor_mismatch');
+  }
+  if (canvasId && !spool?.staging) await checkBojCanvas(canvasId, ctx);
   if (!spool) {
-    const selectionCursor = cursor?.[1] === 'selection' ? cursor : undefined;
-    if (selectionCursor) {
-      const [, , boundFingerprint, , , previousCanvas, nextCanvas, expiresAt] = selectionCursor;
-      if (expiresAt <= Date.now()) throw invalidCursor('cursor_expired');
-      if (
-        boundFingerprint !== requestFingerprint ||
-        (previousCanvas !== (canvasId ?? null) && nextCanvas !== (canvasId ?? null))
-      )
-        throw invalidCursor('cursor_mismatch');
-    }
     const offset = selectionCursor?.[4] ?? 0;
     await expireSpools().catch(() => ctx.log.warning('BOJ observation workspace cleanup failed.'));
     ctx.signal.throwIfAborted();
@@ -611,6 +612,10 @@ export async function runBojObservations(
       ...(selection.available_frequencies && {
         available_frequencies: selection.available_frequencies,
       }),
+      ...(selection.total === 0 &&
+        selection.available_frequencies?.length && {
+          hint: `Choose a branch frequency from available_frequencies: ${selection.available_frequencies.join(', ')}.`,
+        }),
       ...(selection.next_source_position !== undefined && {
         next_source_position: selection.next_source_position,
       }),

@@ -1,6 +1,6 @@
 # bank-of-japan-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 21:07:32
+Generated on: 2026-12-01 16:42:51
 
 ```text
 bank-of-japan-mcp-server/
@@ -185,7 +185,8 @@ bank-of-japan-mcp-server/
 │   │   ├── boj-dataframe.test.ts
 │   │   ├── boj-discovery.test.ts
 │   │   ├── boj-observations.test.ts
-│   │   └── boj-staging.test.ts
+│   │   ├── boj-staging.test.ts
+│   │   └── usage-reporting.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── services/

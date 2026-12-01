@@ -2,6 +2,7 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bojGetPolicyRates } from '@/mcp-server/tools/definitions/boj-get-policy-rates.tool.js';
+import { bojListReference } from '@/mcp-server/tools/definitions/boj-list-reference.tool.js';
 import { dataResponse, dataRow, expectToolError, resultPayload } from '../helpers/boj-fixtures.js';
 
 let monotonic = 0;
@@ -125,6 +126,38 @@ afterEach(() => {
 
 const read = async (input: Parameters<typeof runToolContract<typeof bojGetPolicyRates>>[1]) =>
   resultPayload(await runToolContract(bojGetPolicyRates, input), bojGetPolicyRates.output.parse);
+
+it('preserves the entries for non-policy reference topics', async () => {
+  const reference = resultPayload(
+    await runToolContract(bojListReference, { topic: 'frequencies', limit: 1 }),
+    bojListReference.output.parse,
+  );
+  expect(reference.entries).toEqual([{ code: 'CY', name: 'Calendar year', format: 'YYYY' }]);
+});
+
+it('returns the same qualified identifiers on policy rows and paged reference entries', async () => {
+  const expected = [
+    "FM01'STRDCLUCON",
+    "FM01'STRDCLUCONH",
+    "FM01'STRDCLUCONL",
+    "FM02'STRACLUCON",
+    "IR01'MADR1Z@D",
+  ];
+  const rates = await read({ limit: 1 });
+  const reference = async (cursor?: string) =>
+    resultPayload(
+      await runToolContract(bojListReference, { topic: 'policy_rates', limit: 3, cursor }),
+      bojListReference.output.parse,
+    );
+  const first = await reference();
+  expect(first).toMatchObject({ total: 5, has_more: true, truncated: true });
+  const last = await reference(first.next_cursor ?? undefined);
+  expect(last).toMatchObject({ total: 5, has_more: false, next_cursor: null });
+  expect(rates.rates).toMatchObject(expected.map((qualified_code) => ({ qualified_code })));
+  expect([...first.entries, ...last.entries]).toMatchObject(
+    expected.map((qualified_code) => ({ qualified_code })),
+  );
+});
 
 it('falls back through paged daily history and compresses the basic rate into effective changes', async () => {
   const first = await read({ limit: 1 });

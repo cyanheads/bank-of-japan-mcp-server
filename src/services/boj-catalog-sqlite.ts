@@ -67,14 +67,15 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
     }
   }
   if (filter.exactMode !== 'only') {
-    const tokens = filter.tokens ?? [];
-    const indexed = tokens.filter((token) => /^[a-z0-9]{3,}$/.test(token));
-    if (indexed.length) {
-      where.push('r.rowid IN (SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ?)');
-      params.push(indexed.map((token) => `"${token}"`).join(' AND '));
-    }
-    for (const token of tokens) {
-      where.push('instr(r.search, ?) > 0');
+    for (const token of filter.tokens ?? []) {
+      const indexed = /^[a-z0-9]{3,}$/.test(token);
+      const literal = 'instr(r.search, ?) > 0';
+      const metadata = indexed
+        ? `(r.rowid IN (SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ?) AND ${literal})`
+        : literal;
+      where.push(filter.metadataOnly ? metadata : `(instr(r.code, ?) > 0 OR ${metadata})`);
+      if (!filter.metadataOnly) params.push(token.toUpperCase());
+      if (indexed) params.push(`"${token}"`);
       params.push(token);
     }
   }
@@ -247,9 +248,11 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
           limit > 0 && offset < selectedTotal
             ? handle
                 .prepare<{ payload: string }>(
-                  `SELECT row.payload FROM catalog AS row
-                   JOIN (SELECT MIN(r.ordinal) AS ordinal ${selected.sql} GROUP BY r.code ORDER BY ordinal LIMIT ? OFFSET ?) AS roster
-                   ON row.ordinal = roster.ordinal WHERE row.db = ? AND row.generation = ? ORDER BY row.ordinal`,
+                  `WITH roster AS MATERIALIZED (
+                     SELECT MIN(r.ordinal) AS ordinal ${selected.sql} GROUP BY r.code ORDER BY ordinal LIMIT ? OFFSET ?
+                   )
+                   SELECT row.payload FROM roster CROSS JOIN catalog AS row
+                   WHERE row.db = ? AND row.generation = ? AND row.ordinal = roster.ordinal ORDER BY row.ordinal`,
                 )
                 .all(...selected.params, limit, offset, snapshot.db, snapshot.id)
                 .map(({ payload }) => ({

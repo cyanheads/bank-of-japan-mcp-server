@@ -43,6 +43,7 @@ interface Search extends Page {
   activeOnly: boolean;
   db?: string | undefined;
   frequency?: string | undefined;
+  metadataOnly?: boolean;
   query?: string | undefined;
 }
 
@@ -60,6 +61,8 @@ interface TankanSelection {
 
 /** Catalog-backed availability for an unselected Tankan combination. */
 export interface TankanUnavailable {
+  availableAggregations: string[];
+  availableCombinations: { aggregation: string; frequency: string; series_type: string }[];
   availableFrequencies: string[];
   availableSeriesTypes: string[];
   discontinuedFrequencies: string[];
@@ -79,9 +82,21 @@ interface CatalogJob {
 const ALL_CODES = BOJ_DATABASES.map(({ code }) => code).sort();
 const GLOBAL_SEARCH_CODES = ALL_CODES.filter((code) => code !== 'CO');
 const TANKAN_WIRE_FREQUENCIES = ['CQ', 'FH', 'FY'] as const;
+const TANKAN_AGGREGATIONS = TANKAN_REFERENCE.filter(
+  ({ dimension }) => dimension === 'aggregation',
+).map(({ code }) => code);
+const TANKAN_DIAGNOSTIC_BATCH = 128;
 const TANKAN_SERIES_TYPES = TANKAN_REFERENCE.filter(
   ({ dimension }) => dimension === 'series_type',
 ).map(({ code }) => code);
+const TANKAN_TUPLES = TANKAN_AGGREGATIONS.flatMap((aggregation) =>
+  TANKAN_WIRE_FREQUENCIES.flatMap((wire) =>
+    TANKAN_SERIES_TYPES.map((series_type) => ({
+      wire,
+      combination: { aggregation, frequency: wire === 'CQ' ? 'Q' : wire, series_type },
+    })),
+  ),
+);
 const QUALIFIED_CODE = /^([A-Za-z0-9]+)['’＇]([^\s,'’＇]+)$/u;
 const BARE_CODE = /^[^\s,'’＇]+$/u;
 
@@ -117,7 +132,10 @@ function seriesIdentity(value: string) {
     return { original: qualifiedCode(db, series), db, code: series };
   }
   if (BARE_CODE.test(code)) return { original: code, db: undefined, code };
-  throw validationError("Use a bare series code or a qualified DB'CODE identifier.", { code });
+  throw validationError("Use a bare series code or a qualified DB'CODE identifier.", {
+    reason: 'invalid_code',
+    code,
+  });
 }
 
 function freshness(snapshot: CatalogGeneration): CatalogStaleness | null {
@@ -306,7 +324,13 @@ export function createBojCatalog() {
       });
       if ('status' in prepared) return prepared;
       const { store, snapshots } = prepared;
-      const filter = { activeOnly: input.activeOnly, frequency: input.frequency, exact, tokens };
+      const filter = {
+        activeOnly: input.activeOnly,
+        frequency: input.frequency,
+        exact,
+        tokens,
+        ...(input.metadataOnly && { metadataOnly: true }),
+      };
       const rows: SeriesMetadata[] = [];
       let remainingOffset = input.offset;
       let total = 0;
@@ -423,13 +447,27 @@ export function createBojCatalog() {
       const [snapshot] = snapshots;
       if (!snapshot) throw new Error('Ready catalog has no database generation.');
       const state = readyState(snapshots);
-      if (parent?.length === 5) return { ...state, rows: [], total: 0 };
-      // A child has one positive position after the parent and zeros at all deeper positions.
-      const filter: CatalogFilter = { headers: true };
-      if (parent) {
-        filter.layer = [...parent, '*', ...Array.from({ length: 4 - parent.length }, () => 0)];
+      const headers = { headers: true };
+      if (!parent) {
+        const page = await store.select(snapshot, headers, limit, offset, signal);
+        return { ...state, ...page, parentMissing: false };
       }
-      return { ...state, ...(await store.select(snapshot, filter, limit, offset, signal)) };
+      // A child has one positive position after the parent and zeros at all deeper positions.
+      const padding = Array<number>(5 - parent.length).fill(0);
+      const page = padding.length
+        ? await store.select(
+            snapshot,
+            { ...headers, layer: [...parent, '*', ...padding.slice(1)] },
+            limit,
+            offset,
+            signal,
+          )
+        : { rows: [], total: 0 };
+      const parentMissing =
+        page.total === 0 &&
+        (await store.select(snapshot, { ...headers, layer: [...parent, ...padding] }, 0, 0, signal))
+          .total === 0;
+      return { ...state, ...page, parentMissing };
     },
 
     async databases(signal: AbortSignal) {
@@ -489,9 +527,11 @@ export function createBojCatalog() {
       for (const industry of new Set(input.industries)) {
         for (const size of new Set(input.sizes)) {
           for (const horizon of new Set(input.horizons)) {
-            const code = (seriesType: string, wire: string) =>
-              `TK99${input.aggregation}${industry}${input.item}${seriesType}${wire}${horizon}${size}${input.detailItem}`;
-            const exactCodes = TANKAN_WIRE_FREQUENCIES.map((wire) => code(input.seriesType, wire));
+            const code = (aggregation: string, seriesType: string, wire: string) =>
+              `TK99${aggregation}${industry}${input.item}${seriesType}${wire}${horizon}${size}${input.detailItem}`;
+            const exactCodes = TANKAN_WIRE_FREQUENCIES.map((wire) =>
+              code(input.aggregation, input.seriesType, wire),
+            );
             combinations.push({ industry, size, horizon, code, exactCodes });
           }
         }
@@ -515,58 +555,79 @@ export function createBojCatalog() {
           : [{ ...combination, availableFrequencies }];
       });
       const unavailable: TankanUnavailable[] = [];
-      if (unselected.length) {
-        const wire = input.frequency === 'Q' ? 'CQ' : input.frequency;
-        const alternatives = TANKAN_SERIES_TYPES.filter((type) => type !== input.seriesType);
+      const alternativeTuples = TANKAN_TUPLES.filter(
+        ({ combination }) =>
+          combination.aggregation !== input.aggregation ||
+          combination.series_type !== input.seriesType,
+      );
+      // Batch misses so ordinary portable lookups scan once without allocating every candidate at once.
+      for (let offset = 0; offset < unselected.length; offset += TANKAN_DIAGNOSTIC_BATCH) {
+        const batch = unselected.slice(offset, offset + TANKAN_DIAGNOSTIC_BATCH);
         // A duplicate with an active occurrence is not available only as discontinued.
-        const exactChecks = unselected.flatMap(({ exactCodes }) =>
+        const exactChecks = batch.flatMap(({ exactCodes }) =>
           exactCodes.filter((code) =>
             activeOnly ? !byCode.has(code) : byCode.get(code)?.discontinued,
           ),
         );
-        const alternateCodes = unselected.flatMap(({ code }) =>
-          alternatives.map((type) => code(type, wire)),
+        const candidates = batch.flatMap(({ code }) =>
+          alternativeTuples.map(({ wire, combination: { aggregation, series_type } }) =>
+            code(aggregation, series_type, wire),
+          ),
         );
-        // Read the candidate occurrences in one batch so the portable catalog scans once on misses.
         const diagnostics = await store.select(
           snapshot,
-          { codes: [...exactChecks, ...alternateCodes] },
+          { codes: [...exactChecks, ...candidates] },
           snapshot.count,
           0,
           signal,
         );
         const activeCodes = new Set<string>();
         const discontinuedByCode = new Map<string, string>();
-        const availableAlternates = new Set<string>();
+        const availableByCode = new Map<string, string>();
+        for (const candidate of batch.flatMap(({ exactCodes }) => exactCodes)) {
+          const match = byCode.get(candidate);
+          if (match) availableByCode.set(candidate, match.frequency);
+        }
         for (const row of diagnostics.rows) {
           if (!row.discontinued) activeCodes.add(row.code);
           else if (!discontinuedByCode.has(row.code))
             discontinuedByCode.set(row.code, row.frequency);
-          if (row.frequency === input.frequency && (!activeOnly || !row.discontinued))
-            availableAlternates.add(row.code);
+          if (!activeOnly || !row.discontinued) availableByCode.set(row.code, row.frequency);
         }
-        for (const {
-          industry,
-          size,
-          horizon,
-          code,
-          exactCodes,
-          availableFrequencies,
-        } of unselected) {
+        for (const { industry, size, horizon, code, exactCodes, availableFrequencies } of batch) {
           const discontinuedFrequencies = exactCodes.flatMap((candidate) => {
             if (activeOnly) return discontinuedByCode.get(candidate) ?? [];
             const row = byCode.get(candidate);
             return row?.discontinued && !activeCodes.has(candidate) ? [row.frequency] : [];
           });
+          const availableCombinations = TANKAN_TUPLES.flatMap(({ wire, combination }) => {
+            const { aggregation, frequency, series_type } = combination;
+            return availableByCode.get(code(aggregation, series_type, wire)) === frequency
+              ? [combination]
+              : [];
+          });
+          const atRequestedFrequency = availableCombinations.filter(
+            ({ frequency }) => frequency === input.frequency,
+          );
           unavailable.push({
             industry,
             size,
             horizon,
             availableFrequencies,
             discontinuedFrequencies,
-            availableSeriesTypes: alternatives.filter((type) =>
-              availableAlternates.has(code(type, wire)),
-            ),
+            availableSeriesTypes: atRequestedFrequency
+              .filter(
+                ({ aggregation, series_type }) =>
+                  aggregation === input.aggregation && series_type !== input.seriesType,
+              )
+              .map(({ series_type }) => series_type),
+            availableCombinations,
+            availableAggregations: atRequestedFrequency
+              .filter(
+                ({ aggregation, series_type }) =>
+                  aggregation !== input.aggregation && series_type === input.seriesType,
+              )
+              .map(({ aggregation }) => aggregation),
           });
         }
       }

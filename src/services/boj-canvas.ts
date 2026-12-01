@@ -123,6 +123,12 @@ async function loadCanvas(): Promise<DataCanvas | undefined> {
   return (await nativeAvailable) ? canvas : undefined;
 }
 
+/** Verify an explicit canvas in the caller's tenant when native staging is available. */
+export async function checkBojCanvas(canvasId: string, ctx: Context): Promise<void> {
+  const service = await loadCanvas();
+  if (service) await service.acquire(canvasId, ctx, { signal: ctx.signal });
+}
+
 async function requireCanvas(): Promise<DataCanvas> {
   const service = await loadCanvas();
   if (!service) {

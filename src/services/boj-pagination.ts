@@ -38,8 +38,13 @@ export function readPosition(cursor: string | undefined, selection: string, lega
   return { offset: parsed.data[3], generation: parsed.data[2] };
 }
 
-export function checkGeneration(expected: string | undefined, actual: string) {
-  if (expected !== undefined && expected !== actual) throw staleCursor();
+/** Reject a continuation when its source revision has changed. */
+export function checkGeneration(
+  expected: string | undefined,
+  actual: string,
+  onMismatch = staleCursor,
+) {
+  if (expected !== undefined && expected !== actual) throw onMismatch();
 }
 
 /** Encode the first unreturned item; a terminal page has a null cursor. */

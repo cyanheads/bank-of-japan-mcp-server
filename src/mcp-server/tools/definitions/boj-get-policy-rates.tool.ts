@@ -6,7 +6,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import { getPolicyRates } from '@/services/boj-policy-rates.js';
-import { optionalText, pageNotice, readAnnotations } from '../boj-schemas.js';
+import { optionalText, pageNotice, qualifiedCodeSchema, readAnnotations } from '../boj-schemas.js';
 
 const event = z
   .object({
@@ -34,6 +34,7 @@ export const bojGetPolicyRates = tool('boj_get_policy_rates', {
           .object({
             db: z.string().describe('BOJ database.'),
             code: z.string().describe('Series code.'),
+            qualified_code: qualifiedCodeSchema,
             name: z.string().describe('BOJ series name.'),
             frequency: z.string().describe('Native frequency.'),
             unit: z.string().describe('Unit of the rate.'),
