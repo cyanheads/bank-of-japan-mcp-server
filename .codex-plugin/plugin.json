@@ -1,6 +1,6 @@
 {
   "name": "bank-of-japan-mcp-server",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
