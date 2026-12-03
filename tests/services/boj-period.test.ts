@@ -1,6 +1,6 @@
 /** Native BOJ period conversion, including fiscal and exact daily boundaries. */
 import { expect, it } from 'vitest';
-import { dateWindow, parseFrequency, parsePeriod } from '@/services/boj-period.js';
+import { dateWindow, parseFrequency, parsePeriod, recordedPeriod } from '@/services/boj-period.js';
 
 it.each([
   ['ANNUAL', 2025, 'CY', '2025'],
@@ -15,6 +15,17 @@ it.each([
   const native = parseFrequency(wire);
   expect(native).toBe(frequency);
   expect(parsePeriod(date, native)).toBe(expected);
+  expect(recordedPeriod(String(date), native)).toEqual({ status: 'recorded', period: expected });
+});
+
+it('decodes unrecorded bounds and rejects invalid populated ones', () => {
+  expect(recordedPeriod('', 'Q')).toEqual({ status: 'unrecorded', period: null });
+  expect(recordedPeriod('000000', 'Q')).toEqual({ status: 'unrecorded', period: null });
+  expect(recordedPeriod('202605', 'Q')).toEqual({
+    status: 'invalid',
+    period: null,
+    cause: expect.any(RangeError),
+  });
 });
 
 it('uses monthly daily request bounds while preserving exact day trimming', () => {

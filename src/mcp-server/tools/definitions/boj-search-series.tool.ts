@@ -13,6 +13,7 @@ import {
   nextPosition,
   readPosition,
 } from '@/services/boj-pagination.js';
+import { type NativeFrequency, recordedPeriod } from '@/services/boj-period.js';
 import { getCatalog } from '@/services/boj-runtime.js';
 import {
   attributionSchema,
@@ -177,10 +178,16 @@ export const bojSearchSeries = tool('boj_search_series', {
     return {
       ...base,
       status: result.status,
-      series: result.rows.map((row) => ({
-        ...row,
-        qualified_code: qualifiedCode(row.db, row.code),
-      })),
+      series: result.rows.map((row) => {
+        // Series frequencies are validated when the catalog publishes the generation.
+        const frequency = row.frequency as NativeFrequency;
+        return {
+          ...row,
+          qualified_code: qualifiedCode(row.db, row.code),
+          recorded_start: recordedPeriod(row.start, frequency).period,
+          recorded_end: recordedPeriod(row.end, frequency).period,
+        };
+      }),
       total: result.total,
       has_more: cursor !== null,
       truncated: cursor !== null,

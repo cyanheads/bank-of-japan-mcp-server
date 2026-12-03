@@ -2,6 +2,7 @@
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from '@cyanheads/mcp-ts-core';
 import type { SqliteHandle } from '@cyanheads/mcp-ts-core/mirror';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -101,8 +102,11 @@ afterEach(async () => {
   }
 });
 
-const search = async (input: Parameters<typeof runToolContract<typeof bojSearchSeries>>[1]) =>
-  resultPayload(await runToolContract(bojSearchSeries, input), bojSearchSeries.output.parse);
+const search = async (input: Parameters<typeof runToolContract<typeof bojSearchSeries>>[1]) => {
+  const result = await runToolContract(bojSearchSeries, input);
+  expect(result.isError, JSON.stringify(result.structuredContent)).not.toBe(true);
+  return resultPayload(result, bojSearchSeries.output.parse);
+};
 
 it('searches ordinary possessives literally', async () => {
   publishedRows = [
@@ -129,6 +133,91 @@ it('paginates exact bare codes ahead of earlier metadata matches', async () => {
     total: 1,
     series: [{ code: 'FXERD' }],
   });
+});
+
+it('advertises and renders normalized catalog ranges without changing compact bounds', async () => {
+  publishedRows = [
+    metadataRow('', { LAYER2: 0 }),
+    metadataRow('CALENDAR', {
+      FREQUENCY: 'ANNUAL',
+      START_OF_THE_TIME_SERIES: 2025,
+      END_OF_THE_TIME_SERIES: 2026,
+    }),
+    metadataRow('FISCAL', {
+      FREQUENCY: 'ANNUAL(MAR)',
+      START_OF_THE_TIME_SERIES: 2025,
+      END_OF_THE_TIME_SERIES: 2026,
+    }),
+    metadataRow('HALF', {
+      FREQUENCY: 'SEMIANNUAL',
+      START_OF_THE_TIME_SERIES: 202502,
+      END_OF_THE_TIME_SERIES: 202601,
+    }),
+    metadataRow('FISCAL-HALF', {
+      FREQUENCY: 'SEMIANNUAL(SEP)',
+      START_OF_THE_TIME_SERIES: 202502,
+      END_OF_THE_TIME_SERIES: 202601,
+    }),
+    metadataRow('MISSING', { START_OF_THE_TIME_SERIES: '', END_OF_THE_TIME_SERIES: '000000' }),
+    metadataRow('WEEK', {
+      FREQUENCY: 'WEEKLY(FRIDAY)',
+      START_OF_THE_TIME_SERIES: 20260102,
+      END_OF_THE_TIME_SERIES: 20260109,
+    }),
+    metadataRow('INVALID-WEEK', {
+      FREQUENCY: 'WEEKLY(FRIDAY)',
+      START_OF_THE_TIME_SERIES: 202601,
+      END_OF_THE_TIME_SERIES: 20260109,
+    }),
+    metadataRow('DAY', {
+      FREQUENCY: 'DAILY',
+      START_OF_THE_TIME_SERIES: 20260103,
+      END_OF_THE_TIME_SERIES: 20260104,
+    }),
+  ];
+  const result = await search({ db: 'FM08' });
+  expect(result.series).toMatchObject([
+    { code: 'CALENDAR', start: '2025', end: '2026', recorded_start: '2025', recorded_end: '2026' },
+    { code: 'FISCAL', recorded_start: '2025', recorded_end: '2026' },
+    {
+      code: 'HALF',
+      start: '202502',
+      end: '202601',
+      recorded_start: '2025-H2',
+      recorded_end: '2026-H1',
+    },
+    { code: 'FISCAL-HALF', recorded_start: '2025-H2', recorded_end: '2026-H1' },
+    { code: 'MISSING', start: '', end: '000000', recorded_start: null, recorded_end: null },
+    { code: 'WEEK', recorded_start: '2026-01-02', recorded_end: '2026-01-09' },
+    {
+      code: 'INVALID-WEEK',
+      start: '202601',
+      end: '20260109',
+      recorded_start: null,
+      recorded_end: '2026-01-09',
+    },
+    { code: 'DAY', recorded_start: '2026-01-03', recorded_end: '2026-01-04' },
+  ]);
+  const headers = await runToolContract(bojListReference, { topic: 'layers', db: 'FM08' });
+  const header = resultPayload(headers, bojListReference.output.parse).layers?.[0];
+  expect(header).toBeDefined();
+  expect(header).not.toHaveProperty('recorded_start');
+  expect(header).not.toHaveProperty('recorded_end');
+  expect(z.toJSONSchema(bojSearchSeries.output)).toMatchObject({
+    properties: {
+      series: {
+        items: {
+          properties: {
+            recorded_start: { type: ['string', 'null'] },
+            recorded_end: { type: ['string', 'null'] },
+          },
+        },
+      },
+    },
+  });
+  const reference = z.toJSONSchema(bojListReference.output);
+  expect(reference).not.toHaveProperty('properties.layers.items.properties.recorded_start');
+  expect(reference).not.toHaveProperty('properties.layers.items.properties.recorded_end');
 });
 
 it.each(['SQLite', 'portable'])(
@@ -684,7 +773,7 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
     metadataRow('', { NAME_OF_TIME_SERIES: 'Grandchild', LAYER3: 4, LAYER4: 2 }),
     metadataRow('', { NAME_OF_TIME_SERIES: 'Child 1', LAYER3: 1 }),
     metadataRow('', { NAME_OF_TIME_SERIES: 'Deep leaf', LAYER3: 1, LAYER4: 3, LAYER5: 7 }),
-    metadataRow('SERIES', { LAYER3: 2 }),
+    metadataRow('SERIES', { LAYER3: 2, LAYER4: 3, LAYER5: 4 }),
     ...Array.from({ length: 101 }, (_, i) =>
       metadataRow('', { NAME_OF_TIME_SERIES: `Other child ${i + 1}`, LAYER2: 3, LAYER3: i + 1 }),
     ),
@@ -739,6 +828,18 @@ it.each(['SQLite', 'portable'])('pages nested immediate children on %s', async (
       'unknown_branch',
       'path',
     );
+  }
+  for (const layer of [
+    [1, 2, 2],
+    [1, 2, 2, 3, 4],
+  ]) {
+    expect(await read({ ...input, layer })).toMatchObject({
+      status: 'ready',
+      total: 0,
+      layers: [],
+      next_cursor: null,
+      hint: expect.stringContaining('boj_get_series_observations'),
+    });
   }
   for (const layer of [undefined, [1, 3]]) {
     expectToolError(

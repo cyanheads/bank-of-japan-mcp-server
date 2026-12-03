@@ -15,6 +15,7 @@ import { bojGetSeriesObservations } from '@/mcp-server/tools/definitions/boj-get
 import { bojGetTankan } from '@/mcp-server/tools/definitions/boj-get-tankan.tool.js';
 import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
 import { setBojCanvas } from '@/services/boj-canvas.js';
+import { BOJ_DATABASES } from '@/services/boj-databases.js';
 import { closeObservationSpools, runBojObservations } from '@/services/boj-observations.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
 import {
@@ -66,6 +67,7 @@ let clock = 0;
 let day = 0;
 let canvas: DataCanvas | undefined;
 let catalogs: Map<string, Metadata[]>;
+const failedCatalogs = new Set<string>();
 let respond: (url: URL) => Response;
 let requests: URL[];
 
@@ -78,6 +80,7 @@ beforeEach(async () => {
   clock += 3_600_000;
   vi.spyOn(performance, 'now').mockImplementation(() => clock);
   catalogs = new Map();
+  failedCatalogs.clear();
   requests = [];
   respond = (url) => {
     throw new Error(`Unexpected data request: ${url.pathname}`);
@@ -88,7 +91,7 @@ beforeEach(async () => {
       clock += 2_000;
       if (url.pathname.endsWith('/getMetadata')) {
         const db = url.searchParams.get('db') ?? '';
-        return metadataResponse(db, catalogs.get(db) ?? []);
+        return metadataResponse(failedCatalogs.has(db) ? 'WRONG' : db, catalogs.get(db) ?? []);
       }
       requests.push(url);
       return respond(url);
@@ -183,6 +186,20 @@ it('advertises only the observation output fields each tool can emit', () => {
     'unprocessed_hint',
   ]);
   expect(tankan.filter((key) => !series.includes(key))).toEqual(['unavailable']);
+  for (const output of [bojGetSeriesObservations.output, bojGetTankan.output]) {
+    expect(z.toJSONSchema(output)).toMatchObject({
+      properties: {
+        series: {
+          items: {
+            properties: {
+              recorded_start: { type: ['string', 'null'] },
+              recorded_end: { type: ['string', 'null'] },
+            },
+          },
+        },
+      },
+    });
+  }
   for (const fields of [series, tankan]) {
     expect(fields).toEqual(
       expect.arrayContaining([
@@ -857,6 +874,116 @@ it('returns qualified choices for a bare code shared by two catalogs', async () 
   expect(requests).toHaveLength(0);
 });
 
+it('keeps non-Tankan bare rosters available when CO fails and binds cursors to the routed generations', async () => {
+  catalogs.set('FM08', [metadataRow('FIRST'), metadataRow('SECOND'), metadataRow('THIRD')]);
+  const signal = new AbortController().signal;
+  const catalog = getCatalog();
+  await catalog.resolveCodes(
+    BOJ_DATABASES.filter(({ code }) => code !== 'CO').map(({ code }) => `${code}'MISSING`),
+    signal,
+  );
+  failedCatalogs.add('CO');
+  await catalog.resolveCodes(["CO'MISSING"], signal);
+  vi.mocked(fetch).mockClear();
+  respond = (url) =>
+    dataResponse(url, [dataRow(url.searchParams.get('code') ?? '', 'MONTHLY', [202601], [1])]);
+  const input = { codes: ['first', 'FM08’SECOND', 'THIRD', 'MISSING'], series_limit: 1 };
+  const first = await observe(input);
+  expect(first).toMatchObject({
+    status: 'ready',
+    series: [{ db: 'FM08', code: 'FIRST' }],
+    not_found: ['MISSING'],
+    next_selection_cursor: expect.any(String),
+  });
+  expect(
+    vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).searchParams.get('db')),
+  ).toEqual(['FM08']);
+  failedCatalogs.delete('CO');
+  await catalog.resolveCodes(["CO'MISSING"], signal);
+  const second = await observe({ ...input, cursor: first.next_selection_cursor ?? '' });
+  expect(second).toMatchObject({
+    series: [{ db: 'FM08', code: 'SECOND' }],
+    next_selection_cursor: expect.any(String),
+  });
+  await catalog.resolveCodes(["FM08'THIRD"], signal, { refresh: true });
+  expectToolError(
+    await runToolContract(
+      bojGetSeriesObservations,
+      { ...input, cursor: second.next_selection_cursor ?? '' },
+      contract,
+    ),
+    'cursor_expired',
+    'without a cursor',
+  );
+});
+
+it('uses only CO for a bare Tankan code', async () => {
+  const code = 'TK99F1000601GCQ01000';
+  catalogs.set('CO', [metadataRow(code)]);
+  const signal = new AbortController().signal;
+  await getCatalog().resolveCodes([`CO'${code}`], signal);
+  vi.mocked(fetch).mockClear();
+  respond = (url) => dataResponse(url, [dataRow(code, 'MONTHLY', [202601], [1])]);
+  expect(await observe({ codes: [code.toLowerCase()] })).toMatchObject({
+    status: 'ready',
+    series: [{ db: 'CO', code }],
+  });
+  expect(
+    vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).searchParams.get('db')),
+  ).toEqual(['CO']);
+});
+
+it('reports only CO when the Tankan catalog fails', async () => {
+  const code = 'TK99F1000601GCQ01000';
+  failedCatalogs.add('CO');
+  await getCatalog().resolveCodes([`CO'${code}`], new AbortController().signal);
+  expect(await observe({ codes: [code] })).toMatchObject({
+    status: 'catalog_unavailable',
+    failed: ['CO'],
+    missing: ['CO'],
+    ready: [],
+  });
+});
+
+it('uses each bare code’s scope when qualified selectors add other databases', async () => {
+  const tankanCode = 'TK99F1000601GCQ01000';
+  catalogs.set('CO', [metadataRow('SHARED'), metadataRow(tankanCode), metadataRow('CO-ONLY')]);
+  catalogs.set('FM08', [metadataRow('SHARED'), metadataRow(tankanCode)]);
+  await getCatalog().refresh(new AbortController().signal);
+  respond = (url) =>
+    dataResponse(
+      url,
+      (url.searchParams.get('code') ?? '')
+        .split(',')
+        .map((code) => dataRow(code, 'MONTHLY', [202601], [1])),
+    );
+
+  const output = await observe({
+    codes: [
+      'SHARED',
+      'CO’SHARED',
+      tankanCode,
+      `FM08＇${tankanCode}`,
+      'FM08’SHARED',
+      'CO-ONLY',
+      "CO'CO-ONLY",
+    ],
+    series_limit: 5,
+  });
+  expect(output.series?.map(({ qualified_code }) => qualified_code)).toEqual([
+    "FM08'SHARED",
+    "CO'SHARED",
+    `CO'${tankanCode}`,
+    `FM08'${tankanCode}`,
+    "CO'CO-ONLY",
+  ]);
+  expect(output).toMatchObject({
+    series_total: 5,
+    not_found: ['CO-ONLY'],
+    next_selection_cursor: null,
+  });
+});
+
 it.each(['DATE', 'LAST_UPDATE'])('rejects a wire response that omits %s', async (field) => {
   catalogs.set('FM08', [metadataRow('OMITTED')]);
   respond = (url) => {
@@ -1420,6 +1547,50 @@ function enableCanvas() {
   if (!canvas) throw new Error('Test requires a native DuckDB canvas.');
   setBojCanvas(canvas);
 }
+
+it('renders Tankan and qualified observation ranges equal to their manifest bounds', async () => {
+  enableCanvas();
+  const code = 'TK99F1000601GCQ01000';
+  catalogs.set('CO', [
+    metadataRow(code, {
+      FREQUENCY: 'QUARTERLY',
+      START_OF_THE_TIME_SERIES: 202601,
+      END_OF_THE_TIME_SERIES: 202604,
+    }),
+  ]);
+  respond = (url) => dataResponse(url, [dataRow(code, 'QUARTERLY', [202603], [15])]);
+  const bounds = { start_date: '2026-Q3', end_date: '2026-Q3', stage: true };
+  for (const output of [
+    await observe({ ...bounds, codes: [`CO'${code}`] }),
+    await tankan({ ...bounds, industries: ['1000'], horizons: ['0'] }),
+  ]) {
+    expect.soft(output.series).toMatchObject([
+      {
+        code,
+        start: '202601',
+        end: '202604',
+        recorded_start: '2026-Q1',
+        recorded_end: '2026-Q4',
+        observations: [{ date: '2026-Q3', value: 15 }],
+      },
+    ]);
+    if (!output.staged) throw new Error('Expected a staged table.');
+    const { canvas_id, table_name } = output.staged;
+    const description = resultPayload(
+      await runToolContract(bojDataframeDescribe, { canvas_id, table_name }, contract),
+      bojDataframeDescribe.output.parse,
+    );
+    expect(description.tables[0]?.series).toMatchObject([
+      {
+        code,
+        recorded_start: '2026-Q1',
+        recorded_end: '2026-Q4',
+        staged_start: '2026-Q3',
+        staged_end: '2026-Q3',
+      },
+    ]);
+  }
+});
 
 it('uses the export revision for both inline and staged provenance when the catalog revision is blank', async () => {
   catalogs.set('FM08', [metadataRow('STALE-REVISION', { LAST_UPDATE: '' })]);

@@ -20,8 +20,16 @@ export const catalogRowSchema = z.object({
     .array(z.number().int().nonnegative().describe('Hierarchy position, zero if absent'))
     .length(5)
     .describe('Five ordered BOJ hierarchy positions'),
-  start: z.string().describe('First recorded period in native BOJ format'),
-  end: z.string().describe('Last recorded period in native BOJ format'),
+  start: z
+    .string()
+    .describe(
+      'Compact BOJ start. Annual YYYY, half-year YYYYHH, quarter YYYYQQ, month YYYYMM, week/day YYYYMMDD.',
+    ),
+  end: z
+    .string()
+    .describe(
+      'Compact BOJ end. Annual YYYY, half-year YYYYHH, quarter YYYYQQ, month YYYYMM, week/day YYYYMMDD.',
+    ),
   lastUpdate: z.string().describe('Published series revision date'),
   ordinal: z.number().int().positive().describe('One-based BOJ metadata row, including headers'),
   discontinued: z.boolean().describe('English name has the discontinued prefix'),
@@ -79,6 +87,11 @@ export interface CatalogStorage {
     signal: AbortSignal,
   ): Promise<BranchRows> | BranchRows;
   close(): Promise<void>;
+  exists(
+    snapshot: CatalogGeneration,
+    layer: readonly number[],
+    signal: AbortSignal,
+  ): boolean | Promise<boolean>;
   generation(db: string): CatalogGeneration | undefined | Promise<CatalogGeneration | undefined>;
   replace(db: string, signal: AbortSignal, force: boolean, checkpoint?: string): Promise<void>;
   select(

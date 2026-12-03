@@ -4,7 +4,7 @@ description: Use boj_* tools when researching published Bank of Japan statistics
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -13,14 +13,14 @@ Use this keyless server for BOJ Time-Series Data Search. For a Monetary Policy M
 
 ## Identifiers
 
-- Get database codes from `boj_list_reference` (`databases`) and series identifiers from `boj_search_series`. Copy `qualified_code` exactly, including its database prefix, apostrophe and any `@` in the code. Qualify a bare identifier using the returned choices when resolution is ambiguous.
-- For a branch, copy the returned `path` from a header in the same database's `layers` topic. Use the parent path to browse immediate child headers, and use the branch path with a native frequency to retrieve its descendant series.
+- Get database codes from `boj_list_reference` (`databases`) and series identifiers from `boj_search_series`. Copy `qualified_code` exactly, including its database prefix, apostrophe and any `@` in the code. A qualified code needs only its named database. Bare Tankan identifiers resolve in CO, and other bare identifiers need all 49 non-CO catalogs. Qualify an ambiguous identifier using the returned choices.
+- For a branch, copy the returned `path` from a header in the same database's `layers` topic. Use the parent path to browse immediate child headers. A ready empty child page can still contain series. Pass that path and a native frequency to `boj_get_series_observations`. When starting from a series row’s five-position `layer`, drop trailing zeros first.
 - Get Tankan selector codes from `tankan_codes`, filtering by dimension. The codebook identifies individual selectors. `boj_get_tankan` checks the requested combinations against the CO catalog and returns each matched `qualified_code` and its decoded dimensions.
 
 ## Gates
 
 - Before reporting an absent series, require `ready` for the relevant catalog. Retry `catalog_loading` with the same inputs. For `catalog_unavailable` or a `stale` entry, qualify any absence by the catalog's availability or vintage. An unscoped search excludes CO even when the omitted count is known. Search CO directly for Tankan and turn off `active_only` when looking for discontinued series.
-- Before reporting an observation gap, distinguish a confirmed unknown code, an unprocessed or deferred code, a resolved empty date window, a dated null and a numeric zero. A `collecting` response gives progress only. The catalog's recorded range can lag the export. Use completed window counts and exported observations for claims about the requested window.
+- Before reporting an observation gap, distinguish a confirmed unknown code, an unprocessed or deferred code, a resolved empty date window, a dated null and a numeric zero. A `collecting` response gives progress only. Read `recorded_start` and `recorded_end` in the series’ native frequency. For example, a quarterly `end` of `202603` is `2026-Q3`. The catalog's recorded range can lag the export. Use completed window counts and exported observations for claims about the requested window.
 - Before comparing Tankan series, verify the same measure and survey dimensions. If a combination is unavailable, choose a complete tuple from `availableCombinations`. Copy its aggregation, frequency and series type together. Check `discontinuedFrequencies` when researching historical coverage. An alternative type can measure something different, such as reporting-company counts instead of a yen level. An available series can still have an empty date window.
 
 ## Core chain

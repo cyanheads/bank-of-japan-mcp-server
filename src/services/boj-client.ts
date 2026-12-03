@@ -1,5 +1,8 @@
 /** src/services/boj-client.ts — paced BOJ requests and validation of upstream pages. */
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { type FileHandle, open, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@cyanheads/mcp-ts-core';
 import {
@@ -328,12 +331,96 @@ function writeJson(parser: JSONParser, chunk?: Uint8Array): void {
   }
 }
 
-async function* streamMetadata(
-  response: Response,
+async function spoolMetadata(
+  body: ReadableStream<Uint8Array>,
+  file: FileHandle,
+  signal: AbortSignal,
+): Promise<void> {
+  const reader = body.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  using _listener = addAbortListener(signal, cancel);
+  let ended = false;
+  let position = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await reader.read().catch((error: unknown) => {
+        signal.throwIfAborted();
+        throw new TransientFailure(
+          serviceUnavailable(
+            'The Bank of Japan metadata download was interrupted.',
+            { reason: 'upstream_unavailable' },
+            { cause: error },
+          ),
+        );
+      });
+      signal.throwIfAborted();
+      if (chunk.done) {
+        ended = true;
+        return;
+      }
+      let offset = 0;
+      while (offset < chunk.value.byteLength) {
+        const { bytesWritten } = await file.write(
+          chunk.value,
+          offset,
+          chunk.value.byteLength - offset,
+          position,
+        );
+        if (bytesWritten === 0) throw new Error('The BOJ metadata spool write made no progress.');
+        offset += bytesWritten;
+        position += bytesWritten;
+        signal.throwIfAborted();
+      }
+    }
+  } finally {
+    if (!ended) await cancel();
+    reader.releaseLock();
+  }
+}
+
+async function downloadMetadata(
+  url: URL,
+  caller: AbortSignal,
+  directory: string,
+): Promise<FileHandle> {
+  const signal = AbortSignal.any([caller, AbortSignal.timeout(metadataDeadlineMs)]);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await startRequest(url, signal);
+      await checkHttp(response, signal);
+      if (!response.body) throw upstreamShape();
+      const body = response.body;
+      const path = join(directory, `.boj-metadata-${randomUUID()}.tmp`);
+      try {
+        const file = await open(path, 'wx+', 0o600);
+        let linked = true;
+        try {
+          // No process can reopen the spool, and the OS reclaims it when the descriptor closes.
+          await unlink(path);
+          linked = false;
+          await spoolMetadata(body, file, signal);
+          return file;
+        } catch (error) {
+          await file.close();
+          if (linked) await unlink(path);
+          throw error;
+        }
+      } catch (error) {
+        await body.cancel().catch(() => {});
+        throw error;
+      }
+    } catch (error) {
+      await recover(error, attempt, caller, signal);
+    }
+  }
+}
+
+async function* parseMetadata(
+  file: FileHandle,
   db: string,
   signal: AbortSignal,
 ): AsyncGenerator<MetadataRow, string> {
-  if (!response.body) throw upstreamShape();
   const fields = Object.create(null) as Record<string, unknown>;
   const parser = new JSONParser({
     paths: ['$.STATUS', '$.MESSAGEID', '$.MESSAGE', '$.DATE', '$.DB', '$.RESULTSET.*'],
@@ -374,87 +461,37 @@ async function* streamMetadata(
       fields[key] = value;
     }
   };
-  const reader = response.body.getReader();
-  let ended = false;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const chunk = await reader.read().catch((error: unknown) => {
-        signal.throwIfAborted();
-        throw new TransientFailure(
-          serviceUnavailable(
-            'The Bank of Japan metadata download was interrupted.',
-            { reason: 'upstream_unavailable' },
-            { cause: error },
-          ),
-        );
-      });
-      if (chunk.done) {
-        ended = true;
-        writeJson(parser);
-        break;
-      }
-      writeJson(parser, chunk.value);
-      yield* pending;
-      pending = [];
-    }
-    const { date, noData } = checkResult(fields, response.status);
-    if (!hasResultset || typeof fields.DB !== 'string' || fields.DB.toUpperCase() !== db || noData)
-      throw upstreamShape();
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let position = 0;
+  for (;;) {
     signal.throwIfAborted();
-    return date;
-  } finally {
-    if (!ended) await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+    signal.throwIfAborted();
+    if (bytesRead === 0) break;
+    position += bytesRead;
+    writeJson(parser, buffer.subarray(0, bytesRead));
+    for (const row of pending) {
+      signal.throwIfAborted();
+      yield row;
+    }
+    pending = [];
   }
+  writeJson(parser);
+  const { date, noData } = checkResult(fields, 200);
+  if (!hasResultset || typeof fields.DB !== 'string' || fields.DB.toUpperCase() !== db || noData)
+    throw upstreamShape();
+  return date;
 }
 
 /** Stream metadata into a private generation. Publish only on successful completion, which returns the publication DATE. */
 export async function* metadataRows(
   db: string,
   caller: AbortSignal,
+  directory: string,
 ): AsyncGenerator<MetadataRow, string> {
   const url = makeUrl('getMetadata', db, new URLSearchParams());
-  const signal = AbortSignal.any([caller, AbortSignal.timeout(metadataDeadlineMs)]);
-  const prefix = createHash('sha256');
-  let emitted = 0;
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const response = await startRequest(url, signal);
-      await checkHttp(response, signal);
-      const rows = streamMetadata(response, db.toUpperCase(), signal);
-      const replayCount = emitted;
-      const replay = replayCount > 0 ? createHash('sha256') : undefined;
-      let verifiedPrefix = replay === undefined;
-      try {
-        for (;;) {
-          const next = await rows.next();
-          if (next.done) {
-            if (!verifiedPrefix) throw upstreamShape();
-            return next.value;
-          }
-          const row = next.value;
-          const encoded = JSON.stringify(row);
-          // Check the staged prefix against the new export before yielding its first unseen row.
-          if (replay && row.ordinal <= replayCount) {
-            replay.update(encoded);
-            if (row.ordinal === replayCount) {
-              if (!replay.digest().equals(prefix.copy().digest())) throw upstreamShape();
-              verifiedPrefix = true;
-            }
-            continue;
-          }
-          prefix.update(encoded);
-          emitted++;
-          yield row;
-        }
-      } finally {
-        await rows.return('');
-      }
-    } catch (error) {
-      await recover(error, attempt, caller, signal);
-    }
-  }
+  await using file = await downloadMetadata(url, caller, directory);
+  return yield* parseMetadata(file, db.toUpperCase(), caller);
 }
 
 function observationOptions(request: CommonRequest): URLSearchParams {

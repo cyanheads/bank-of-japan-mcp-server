@@ -14,7 +14,7 @@ const codesSchema = z
   .array(z.string().trim().min(1).describe("Bare series code or qualified DB'CODE identifier."))
   .min(1)
   .describe(
-    'Series codes in the order to retrieve them. Use qualified codes for scoped lookup. Up to 250 unique identifiers are resolved. The rest are returned for a new call.',
+    'Series codes in retrieval order. Qualified codes use their named database. Bare Tankan codes use CO, and other bare codes use the non-CO catalogs. Up to 250 unique identifiers are resolved. The rest are returned for a new call.',
   );
 const pathPosition = z
   .union([z.number().int().positive().describe('One-based layer position.'), z.literal('*')])

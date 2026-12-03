@@ -14,7 +14,17 @@ export const qualifiedCodeSchema = z
   .string()
   .describe("DB'CODE identifier for boj_get_series_observations.");
 export const qualifiedSeriesSchema = seriesSchema
-  .extend({ qualified_code: qualifiedCodeSchema })
+  .extend({
+    qualified_code: qualifiedCodeSchema,
+    recorded_start: z
+      .string()
+      .nullable()
+      .describe('First normalized catalog period, or null if unavailable.'),
+    recorded_end: z
+      .string()
+      .nullable()
+      .describe('Last normalized catalog period, or null if unavailable.'),
+  })
   .describe('Bilingual metadata and identifiers for one BOJ series.');
 export const staleSchema = z
   .array(

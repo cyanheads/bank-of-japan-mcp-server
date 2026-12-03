@@ -570,6 +570,8 @@ export async function runBojObservations(
       series.push({
         ...row.metadata,
         qualified_code: qualifiedCode(row.metadata.db, row.metadata.code),
+        recorded_start: row.recordedStart,
+        recorded_end: row.recordedEnd,
         observations,
         window_count: row.count,
         null_count: row.nullCount,

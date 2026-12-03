@@ -99,6 +99,7 @@ const TANKAN_TUPLES = TANKAN_AGGREGATIONS.flatMap((aggregation) =>
 );
 const QUALIFIED_CODE = /^([A-Za-z0-9]+)['’＇]([^\s,'’＇]+)$/u;
 const BARE_CODE = /^[^\s,'’＇]+$/u;
+const TANKAN_CODE = /^TK99[A-Z0-9]{16}$/;
 
 /** Canonicalize identifier spelling without changing literal search terms. */
 export function normalizeQualifiedCode(value: string): string | undefined {
@@ -381,10 +382,17 @@ export function createBojCatalog() {
       signal: AbortSignal,
       options: { refresh?: boolean } = {},
     ) {
-      const identities = codes.map(seriesIdentity);
-      const scoped = identities.flatMap(({ db }) => (db ? [db] : []));
+      const identities = codes.map((value) => {
+        const identity = seriesIdentity(value);
+        const scope = identity.db
+          ? [identity.db]
+          : TANKAN_CODE.test(identity.code)
+            ? ['CO']
+            : GLOBAL_SEARCH_CODES;
+        return { ...identity, scope };
+      });
       const global = identities.some(({ db }) => !db);
-      const databases = global ? ALL_CODES : [...new Set(scoped)].sort();
+      const databases = [...new Set(identities.flatMap(({ scope }) => scope))].sort();
       const prepared = await prepare(databases, signal, {
         global: global && !options.refresh,
         force: Boolean(options.refresh),
@@ -395,7 +403,7 @@ export function createBojCatalog() {
       for (const snapshot of snapshots) {
         const wanted = [
           ...new Set(
-            identities.filter(({ db }) => !db || db === snapshot.db).map(({ code }) => code),
+            identities.filter(({ scope }) => scope.includes(snapshot.db)).map(({ code }) => code),
           ),
         ];
         const matches = await store.select(
@@ -415,8 +423,8 @@ export function createBojCatalog() {
       const missing = new Set<string>();
       const ambiguous = new Map<string, string[]>();
       for (const identity of identities) {
-        const matches = (byCode.get(identity.code) ?? []).filter(
-          (row) => !identity.db || row.db === identity.db,
+        const matches = (byCode.get(identity.code) ?? []).filter((row) =>
+          identity.scope.includes(row.db),
         );
         const [match] = matches;
         if (!match) missing.add(identity.original);
@@ -453,20 +461,20 @@ export function createBojCatalog() {
         return { ...state, ...page, parentMissing: false };
       }
       // A child has one positive position after the parent and zeros at all deeper positions.
-      const padding = Array<number>(5 - parent.length).fill(0);
-      const page = padding.length
+      const remainingDepth = 5 - parent.length;
+      const page = remainingDepth
         ? await store.select(
             snapshot,
-            { ...headers, layer: [...parent, '*', ...padding.slice(1)] },
+            {
+              ...headers,
+              layer: [...parent, '*', ...Array<number>(remainingDepth - 1).fill(0)],
+            },
             limit,
             offset,
             signal,
           )
         : { rows: [], total: 0 };
-      const parentMissing =
-        page.total === 0 &&
-        (await store.select(snapshot, { ...headers, layer: [...parent, ...padding] }, 0, 0, signal))
-          .total === 0;
+      const parentMissing = page.total === 0 && !(await store.exists(snapshot, parent, signal));
       return { ...state, ...page, parentMissing };
     },
 

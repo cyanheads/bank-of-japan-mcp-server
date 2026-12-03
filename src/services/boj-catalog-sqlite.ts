@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import {
   defineMirror,
   type MirrorRow,
+  type SqliteMirrorStoreSpec,
   type SqlValue,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
@@ -23,8 +24,16 @@ import {
 import { metadataRows } from './boj-client.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 
-const BATCH_SIZE = 500;
+const BATCH_SIZE = 100;
+// Small generations are cheaper to scan than to open FTS posting lists shared by all databases.
+const INDEXED_SEARCH_MIN_ROWS = 10_000;
 const CODE_INDEX = 'catalog_code_db_generation_idx';
+const CODE_FTS = 'catalog_code_fts';
+const GENERATION_INDEX = 'catalog_db_generation_idx';
+// Publication markers keep their rowid across refreshes, outside later generations' row spans.
+const generationBounds = `rowid BETWEEN
+  (SELECT rowid FROM catalog INDEXED BY ${GENERATION_INDEX} WHERE db = ? AND generation = ? AND ordinal > 0 ORDER BY rowid LIMIT 1) AND
+  (SELECT rowid FROM catalog INDEXED BY ${GENERATION_INDEX} WHERE db = ? AND generation = ? AND ordinal > 0 ORDER BY rowid DESC LIMIT 1)`;
 
 function selector(generation: CatalogGeneration, filter: CatalogFilter) {
   const where = [
@@ -66,20 +75,34 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
       }
     }
   }
+  let indexCandidates = false;
   if (filter.exactMode !== 'only') {
     for (const token of filter.tokens ?? []) {
       const indexed = /^[a-z0-9]{3,}$/.test(token);
-      const literal = 'instr(r.search, ?) > 0';
-      const metadata = indexed
-        ? `(r.rowid IN (SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ?) AND ${literal})`
-        : literal;
+      const metadata = 'instr(r.search, ?) > 0';
+      const metadataMatches = 'SELECT rowid FROM catalog_fts WHERE catalog_fts MATCH ?';
+      if (indexed) {
+        const phrase = `"${token}"`;
+        if (filter.metadataOnly) {
+          where.push(`r.rowid IN (${metadataMatches})`);
+          params.push(phrase);
+        } else if (generation.count >= INDEXED_SEARCH_MIN_ROWS) {
+          where.push(
+            `r.rowid IN (${metadataMatches} AND ${generationBounds} UNION SELECT rowid FROM ${CODE_FTS} WHERE ${CODE_FTS} MATCH ? AND ${generationBounds})`,
+          );
+          const scope = [generation.db, generation.id, generation.db, generation.id];
+          params.push(phrase, ...scope, phrase, ...scope);
+          indexCandidates = true;
+        }
+      }
       where.push(filter.metadataOnly ? metadata : `(instr(r.code, ?) > 0 OR ${metadata})`);
       if (!filter.metadataOnly) params.push(token.toUpperCase());
-      if (indexed) params.push(`"${token}"`);
       params.push(token);
     }
   }
-  return { sql: `FROM catalog AS r WHERE ${where.join(' AND ')}`, params };
+  // Let the candidate list drive rowid lookups instead of scanning the generation's ordinal index.
+  const source = indexCandidates ? 'catalog AS r NOT INDEXED' : 'catalog AS r';
+  return { sql: `FROM ${source} WHERE ${where.join(' AND ')}`, params };
 }
 
 /** Only an absent or incompatible driver falls back. SQLite data and I/O errors propagate. */
@@ -99,7 +122,7 @@ export function nativeCatalogUnavailable(error: unknown): boolean {
 }
 
 export async function createSqliteCatalog(directory: string): Promise<CatalogStorage> {
-  const store = sqliteMirrorStore({
+  const spec = {
     path: join(directory, 'catalog.sqlite'),
     table: 'catalog',
     primaryKey: 'id',
@@ -121,35 +144,74 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
     },
     fts: ['search'],
     ftsTokenizer: 'trigram',
+    version: 2,
+    migrations: [
+      {
+        version: 2,
+        up(handle) {
+          // Keep the index current even when an older process writes to the same catalog.
+          handle.exec(`
+            CREATE INDEX ${GENERATION_INDEX} ON catalog(db, generation) WHERE ordinal > 0;
+            CREATE VIRTUAL TABLE ${CODE_FTS} USING fts5(code, content='catalog', tokenize='trigram');
+            INSERT INTO ${CODE_FTS}(${CODE_FTS}) VALUES ('rebuild');
+            CREATE TRIGGER ${CODE_FTS}_insert AFTER INSERT ON catalog BEGIN
+              INSERT INTO ${CODE_FTS}(rowid, code) VALUES (NEW.rowid, NEW.code);
+            END;
+            CREATE TRIGGER ${CODE_FTS}_delete AFTER DELETE ON catalog BEGIN
+              INSERT INTO ${CODE_FTS}(${CODE_FTS}, rowid, code) VALUES ('delete', OLD.rowid, OLD.code);
+            END;
+            CREATE TRIGGER ${CODE_FTS}_update AFTER UPDATE ON catalog
+            WHEN OLD.rowid IS NOT NEW.rowid OR OLD.code IS NOT NEW.code BEGIN
+              INSERT INTO ${CODE_FTS}(${CODE_FTS}, rowid, code) VALUES ('delete', OLD.rowid, OLD.code);
+              INSERT INTO ${CODE_FTS}(rowid, code) VALUES (NEW.rowid, NEW.code);
+            END;
+          `);
+        },
+      },
+    ],
     indexes: [
       { name: CODE_INDEX, columns: ['code', 'db', 'generation'] },
       { columns: ['db', 'generation', 'frequency', 'ordinal'] },
       { columns: ['db', 'generation', 'ordinal'] },
     ],
-  });
+  } satisfies SqliteMirrorStoreSpec;
+  const store = sqliteMirrorStore(spec);
   const handle = await store.raw();
   const marker = handle.prepare<{ payload: string }>('SELECT payload FROM catalog WHERE id = ?');
-  const superseded = handle.prepare<{ generation: string }>(
-    'SELECT DISTINCT generation FROM catalog WHERE db = ? AND generation <> ?',
-  );
-  const collect = handle.prepare<{ id: string }>(
-    'SELECT id FROM catalog WHERE db = ? AND generation = ? LIMIT ?',
+  // Seek either side of the published generation so large current catalogs aren't scanned.
+  const obsoleteRows = ['<', '>'].map((direction) =>
+    handle.prepare<{ id: string }>(
+      `SELECT id FROM catalog WHERE db = ? AND generation ${direction} ? AND ordinal > 0 LIMIT ?`,
+    ),
   );
   const generation = (db: string) => {
     const row = marker.get(db);
     return row ? generationSchema.parse(JSON.parse(row.payload)) : undefined;
   };
+  async function* sweep(db: string, keep: string, signal: AbortSignal, cursor?: string) {
+    for (const collect of obsoleteRows) {
+      for (;;) {
+        signal.throwIfAborted();
+        const keys = collect.all(db, keep, BATCH_SIZE);
+        if (!keys.length) break;
+        yield { records: [], tombstones: keys.map(({ id }) => id), cursor };
+        await setImmediate(undefined, { signal });
+      }
+    }
+  }
   let pending: { db: string; force: boolean; checkpoint?: string | undefined } | undefined;
   const mirror = defineMirror({
     name: 'boj-catalog',
     store,
-    async *sync({ signal }) {
+    async *sync({ signal, cursor }) {
       if (!pending) throw new Error('Catalog sync has no database.');
       const { db, force, checkpoint } = pending;
       const previous = generation(db);
       if (force || !previous || refreshDay(Date.parse(previous.refreshedAt)) !== refreshDay()) {
+        // All stored generation IDs are nonempty UUIDs, including unpublished ones.
+        yield* sweep(db, previous?.id ?? '', signal, cursor);
         const id = randomUUID();
-        const rows = metadataRows(db, signal);
+        const rows = metadataRows(db, signal, directory);
         const frequencies = new Set<string>();
         let count = 0;
         let batch: MirrorRow[] = [];
@@ -208,21 +270,25 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       }
       const current = generation(db);
       if (!current) throw new Error('Catalog sync completed without a generation marker.');
-      for (const { generation: obsolete } of superseded.all(db, current.id)) {
-        for (
-          let keys = collect.all(db, obsolete, BATCH_SIZE);
-          keys.length;
-          keys = collect.all(db, obsolete, BATCH_SIZE)
-        ) {
-          yield { records: [], tombstones: keys.map(({ id }) => id), cursor: db };
-          await setImmediate(undefined, { signal });
-        }
-      }
+      yield* sweep(db, current.id, signal, db);
       if (checkpoint) yield { records: [], cursor: db, checkpoint };
     },
   });
   return {
     generation,
+    exists(snapshot, layer, signal) {
+      signal.throwIfAborted();
+      return handle.transaction(() => {
+        if (generation(snapshot.db)?.id !== snapshot.id) throw generationChanged();
+        const positions = layer.map((_, i) => `layer${i + 1} = ?`);
+        const where = ['db = ?', 'generation = ?', 'ordinal > 0', ...positions];
+        return Boolean(
+          handle
+            .prepare(`SELECT 1 FROM catalog WHERE ${where.join(' AND ')} LIMIT 1`)
+            .get(snapshot.db, snapshot.id, ...layer),
+        );
+      });
+    },
     branch(snapshot, layer, frequency, limit, offset, signal) {
       signal.throwIfAborted();
       return handle.transaction(() => {
@@ -307,25 +373,35 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       }
     },
     async verify() {
-      const integrity = await store.integrityCheck();
+      // FTS5's PRAGMA integrity hook can read cached segments replaced by another connection.
+      await using verifier = sqliteMirrorStore(spec);
+      const integrity = await verifier.integrityCheck();
       if (!integrity.ok) throw new Error('SQLite catalog integrity check failed.');
-      handle.transaction(() => {
-        const counts = handle.prepare<{ frequency: string; count: number }>(
+      const check = await verifier.raw();
+      check.transaction(() => {
+        check
+          .prepare(`INSERT INTO ${CODE_FTS}(${CODE_FTS}, rank) VALUES ('integrity-check', 1)`)
+          .run();
+        const markers = check.prepare<{ payload: string }>(
+          'SELECT payload FROM catalog WHERE id = ?',
+        );
+        const counts = check.prepare<{ frequency: string; count: number }>(
           "SELECT frequency, COUNT(*) AS count FROM catalog WHERE db = ? AND generation = ? AND code <> '' GROUP BY frequency ORDER BY frequency",
         );
-        for (const db of BOJ_DATABASES) {
-          const snapshot = generation(db.code);
-          if (!snapshot) continue;
-          const rows = counts.all(db.code, snapshot.id);
+        for (const { code } of BOJ_DATABASES) {
+          const row = markers.get(code);
+          if (!row) continue;
+          const snapshot = generationSchema.parse(JSON.parse(row.payload));
+          const rows = counts.all(code, snapshot.id);
           if (
             rows.reduce((sum, row) => sum + row.count, 0) !== snapshot.count ||
-            JSON.stringify(rows.map((row) => row.frequency)) !==
+            JSON.stringify(rows.map((entry) => entry.frequency)) !==
               JSON.stringify(snapshot.frequencies)
           ) {
-            throw new Error(`Catalog counts do not match the rows for ${db.code}.`);
+            throw new Error(`Catalog counts do not match the rows for ${code}.`);
           }
         }
-      });
+      }, 'immediate');
     },
     close: () => mirror.close(),
   };

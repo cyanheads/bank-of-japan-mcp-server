@@ -5,7 +5,7 @@ import {
   type BranchFrequency,
   dateWindow,
   type NativeFrequency,
-  parsePeriod,
+  recordedPeriod,
 } from './boj-period.js';
 
 export type LayerRequest = {
@@ -40,15 +40,6 @@ export type ObservationRequest = {
   exact?: boolean;
 };
 
-function recordedPeriod(raw: string, frequency: NativeFrequency) {
-  if (!raw || /^0+$/.test(raw)) return null;
-  try {
-    return parsePeriod(raw, frequency);
-  } catch (cause) {
-    throw serializationError('The BOJ catalog contains an invalid recorded period.', { cause });
-  }
-}
-
 /** Preserve source order while grouping requests by database and exact native frequency. */
 export function planObservations(
   roster: SeriesMetadata[],
@@ -61,11 +52,22 @@ export function planObservations(
     // Catalog normalization validates native frequency before publishing the generation.
     const frequency = metadata.frequency as NativeFrequency;
     const window = dateWindow(frequency, start, end);
-    const recordedStart = recordedPeriod(metadata.start, frequency);
-    const recordedEnd = recordedPeriod(metadata.end, frequency);
-    const first = [window.startPeriod ?? '', recordedStart ?? ''].sort().at(-1) ?? '';
-    const last = [window.endPeriod ?? '~', recordedEnd ?? '~'].sort()[0] ?? '~';
+    const startBound = recordedPeriod(metadata.start, frequency);
+    const endBound = recordedPeriod(metadata.end, frequency);
+    for (const bound of [startBound, endBound]) {
+      if (bound.status === 'invalid') {
+        throw serializationError('The BOJ catalog contains an invalid recorded period.', {
+          cause: bound.cause,
+        });
+      }
+    }
+    const { period: recordedStart } = startBound;
+    const { period: recordedEnd } = endBound;
     const { startPeriod, endPeriod } = window;
+    const lower = startPeriod ?? '';
+    const upper = endPeriod ?? '~';
+    const first = recordedStart !== null && recordedStart > lower ? recordedStart : lower;
+    const last = recordedEnd !== null && recordedEnd < upper ? recordedEnd : upper;
     const row = {
       metadata,
       frequency,

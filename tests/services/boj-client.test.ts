@@ -1,12 +1,17 @@
 /** Exercise the BOJ wire client at its HTTP and timing boundaries. */
+import { mkdtemp, readdir, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dataCodePage, dataLayerPage, metadataRows } from '@/services/boj-client.js';
 import { dataResponse, dataRow, metadataResponse, metadataRow } from '../helpers/boj-fixtures.js';
 
 // Route the promise timer through Vitest's virtual clock while preserving cancellation.
+const onPause = vi.hoisted(() => vi.fn<(ms: number) => void>());
 vi.mock('node:timers/promises', () => ({
   setTimeout(ms: number, _value: undefined, { signal }: { signal: AbortSignal }) {
     signal.throwIfAborted();
+    onPause(ms);
     return new Promise<void>((resolve, reject) => {
       const abort = () => {
         clearTimeout(timer);
@@ -25,15 +30,20 @@ const signal = () => new AbortController().signal;
 const request = { db: 'ir01', codes: ['madR1z@d', 'SECOND'], frequency: 'D' } as const;
 
 describe('BOJ transport', () => {
-  beforeEach(() => {
+  let directory: string;
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'boj-client-'));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
     vi.setSystemTime(new Date('2026-11-30T00:00:00Z'));
     // Monotonic process time continues between isolated requests and tests.
     vi.advanceTimersByTime(120_000 * ++testClock);
   });
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    onPause.mockReset();
+    await rmdir(directory);
   });
   let testClock = 0;
 
@@ -88,7 +98,7 @@ describe('BOJ transport', () => {
       }),
     );
     const first = dataCodePage({ ...request, fresh: true }, signal());
-    const rows = metadataRows('IR01', signal());
+    const rows = metadataRows('IR01', signal(), directory);
     const metadata = rows.next();
     await vi.advanceTimersByTimeAsync(5_000);
     await expect(first).resolves.toMatchObject({ series: [{ code: 'SECOND' }] });
@@ -211,45 +221,168 @@ describe('BOJ transport', () => {
     });
   });
 
-  it.each([false, true])(
-    'verifies the prefix after an interrupted metadata stream (changed=%s)',
-    async (changed) => {
-      const response = metadataResponse('IR01', [metadataRow('FIRST'), metadataRow('SECOND')]);
-      const body = await response.text();
-      const delimiter = body.indexOf('},{"SERIES_CODE"') + 2;
-      const prefixRead = Promise.withResolvers<void>();
-      const broken = new Response(
-        new ReadableStream({
+  it('retries an interrupted transfer before yielding rows from the replacement export', async () => {
+    const response = metadataResponse('IR01', [metadataRow('FIRST'), metadataRow('REMOVED')]);
+    const body = await response.text();
+    const delimiter = body.indexOf('},{"SERIES_CODE"') + 2;
+    const pulled = Promise.withResolvers<void>();
+    const interrupt = Promise.withResolvers<void>();
+    const broken = new Response(
+      new ReadableStream(
+        {
           start(stream) {
             stream.enqueue(new TextEncoder().encode(body.slice(0, delimiter)));
-            return;
           },
           async pull(stream) {
-            await prefixRead.promise;
+            pulled.resolve();
+            await interrupt.promise;
             stream.error(new TypeError('connection closed'));
           },
-        }),
+        },
+        { highWaterMark: 0 },
+      ),
+    );
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(broken)
+      .mockResolvedValueOnce(metadataResponse('IR01', [metadataRow('NEW'), metadataRow('SECOND')]));
+    vi.stubGlobal('fetch', fetchMock);
+    const rows = metadataRows('IR01', signal(), directory);
+    const first = rows.next();
+    await pulled.promise;
+    expect(await readdir(directory)).toEqual([]);
+    const retry = Promise.withResolvers<void>();
+    onPause.mockImplementationOnce(() => retry.resolve());
+    interrupt.resolve();
+    await retry.promise;
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(first).resolves.toMatchObject({ value: { ordinal: 1, SERIES_CODE: 'NEW' } });
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 2, SERIES_CODE: 'SECOND' },
+    });
+    await expect(rows.next()).resolves.toEqual({ done: true, value: '2026-11-30T09:00:00+09:00' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('yields metadata in source order and returns its publication date', async () => {
+    vi.stubGlobal('fetch', () =>
+      metadataResponse('IR01', [metadataRow('FIRST'), metadataRow('SECOND')]),
+    );
+    const rows = metadataRows('IR01', signal(), directory);
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 1, SERIES_CODE: 'FIRST' },
+    });
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 2, SERIES_CODE: 'SECOND' },
+    });
+    await expect(rows.next()).resolves.toEqual({ done: true, value: '2026-11-30T09:00:00+09:00' });
+  });
+
+  it('finishes ingest after the completed transfer deadline expires', async () => {
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    vi.stubGlobal('fetch', () =>
+      metadataResponse('IR01', [metadataRow('FIRST'), metadataRow('SECOND')]),
+    );
+    const rows = metadataRows('IR01', signal(), directory);
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 1, SERIES_CODE: 'FIRST' },
+    });
+    deadline.abort(new DOMException('Transfer deadline elapsed', 'TimeoutError'));
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 2, SERIES_CODE: 'SECOND' },
+    });
+    await expect(rows.next()).resolves.toEqual({ done: true, value: '2026-11-30T09:00:00+09:00' });
+  });
+
+  it.each(['deadline', 'caller'] as const)(
+    'cancels a stalled transfer on %s abort',
+    async (source) => {
+      const deadline = new AbortController();
+      const caller = new AbortController();
+      const pulled = Promise.withResolvers<void>();
+      const cancel = vi.fn();
+      const fetchMock = vi.fn(
+        () =>
+          new Response(
+            new ReadableStream({
+              pull() {
+                pulled.resolve();
+              },
+              cancel,
+            }),
+          ),
       );
-      const fetchMock = vi
-        .fn()
-        .mockResolvedValueOnce(broken)
-        .mockResolvedValueOnce(
-          metadataResponse('IR01', [metadataRow(changed ? 'NEW' : 'FIRST'), metadataRow('SECOND')]),
-        );
+      vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
       vi.stubGlobal('fetch', fetchMock);
-      const rows = metadataRows('IR01', signal());
-      await expect(rows.next()).resolves.toMatchObject({
-        value: { ordinal: 1, SERIES_CODE: 'FIRST' },
-      });
-      prefixRead.resolve();
-      const next = rows.next();
-      const check = changed
-        ? expect(next).rejects.toMatchObject({ data: { reason: 'invalid_upstream_response' } })
-        : expect(next).resolves.toMatchObject({ value: { ordinal: 2, SERIES_CODE: 'SECOND' } });
-      await vi.advanceTimersByTimeAsync(2_000);
-      await check;
-      if (!changed) await expect(rows.next()).resolves.toMatchObject({ done: true });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const rows = metadataRows('IR01', caller.signal, directory);
+      const pending = rows.next();
+      const aborted = new DOMException('Transfer stopped', 'AbortError');
+      const failed =
+        source === 'deadline'
+          ? expect(pending).rejects.toMatchObject({ data: { reason: 'upstream_timeout' } })
+          : expect(pending).rejects.toBe(aborted);
+      await pulled.promise;
+      if (source === 'deadline') deadline.abort();
+      else caller.abort(aborted);
+      await failed;
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(await readdir(directory)).toEqual([]);
     },
   );
+
+  it('checks caller cancellation before yielding a buffered metadata row', async () => {
+    const caller = new AbortController();
+    const aborted = new DOMException('Ingest stopped', 'AbortError');
+    vi.stubGlobal('fetch', () =>
+      metadataResponse('IR01', [metadataRow('FIRST'), metadataRow('SECOND')]),
+    );
+    const rows = metadataRows('IR01', caller.signal, directory);
+    await expect(rows.next()).resolves.toMatchObject({
+      value: { ordinal: 1, SERIES_CODE: 'FIRST' },
+    });
+    caller.abort(aborted);
+    await expect(rows.next()).rejects.toBe(aborted);
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('closes an early return from a multi-chunk metadata export', async () => {
+    const large = { ...metadataRow('FIRST'), NOTES: 'あ'.repeat(65_536) };
+    vi.stubGlobal('fetch', () => metadataResponse('IR01', [large, metadataRow('SECOND')]));
+    const rows = metadataRows('IR01', signal(), directory);
+    const first = await rows.next();
+    expect(first).toMatchObject({ done: false, value: { ordinal: 1, SERIES_CODE: 'FIRST' } });
+    if (!first.done) expect(first.value.NOTES === large.NOTES).toBe(true);
+    await expect(rows.return('')).resolves.toEqual({ done: true, value: '' });
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('returns the publication date for a valid empty result set', async () => {
+    vi.stubGlobal('fetch', () => metadataResponse('IR01', []));
+    const rows = metadataRows('IR01', signal(), directory);
+    await expect(rows.next()).resolves.toEqual({ done: true, value: '2026-11-30T09:00:00+09:00' });
+  });
+
+  it('does not retry a malformed completed metadata export', async () => {
+    const fetchMock = vi.fn(() => new Response('{"RESULTSET":'));
+    vi.stubGlobal('fetch', fetchMock);
+    const rows = metadataRows('IR01', signal(), directory);
+    await expect(rows.next()).rejects.toMatchObject({
+      data: { reason: 'invalid_upstream_response', retryable: false },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('does not retry when the selected directory cannot hold a spool', async () => {
+    const cancel = vi.fn();
+    const fetchMock = vi.fn(() => new Response(new ReadableStream({ cancel })));
+    vi.stubGlobal('fetch', fetchMock);
+    const rows = metadataRows('IR01', signal(), join(directory, 'absent'));
+    await expect(rows.next()).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
 });

@@ -66,6 +66,22 @@ export function parsePeriod(raw: string | number, frequency: NativeFrequency): s
   throw new RangeError(`Invalid BOJ ${frequency} period: ${text}`);
 }
 
+type RecordedPeriod =
+  | { status: 'unrecorded'; period: null }
+  | { status: 'recorded'; period: string }
+  | { status: 'invalid'; period: null; cause: RangeError };
+
+/** Decode a catalog bound and distinguish missing source values from unusable ones. */
+export function recordedPeriod(raw: string, frequency: NativeFrequency): RecordedPeriod {
+  if (!raw || /^0+$/.test(raw)) return { status: 'unrecorded', period: null };
+  try {
+    return { status: 'recorded', period: parsePeriod(raw, frequency) };
+  } catch (cause) {
+    if (!(cause instanceof RangeError)) throw cause;
+    return { status: 'invalid', period: null, cause };
+  }
+}
+
 const boundSyntax = /(\d{4})(?:-(?:(\d{2})(?:-(\d{2}))?|[Qq]([1-4])|[Hh]([1-2])))?/;
 const boundMatcher = new RegExp(`^${boundSyntax.source}$`);
 

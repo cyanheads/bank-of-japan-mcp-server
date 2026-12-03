@@ -94,6 +94,13 @@ export function createFlatCatalog(directory: string): CatalogStorage {
 
   return {
     generation,
+    async exists(snapshot, layer, signal) {
+      signal.throwIfAborted();
+      for await (const row of readRows(snapshot, signal)) {
+        if (matchesLayer(row, layer)) return true;
+      }
+      return false;
+    },
     async branch(snapshot, layer, frequency, limit, offset, signal) {
       let exists = false;
       let total = 0;
@@ -153,7 +160,7 @@ export function createFlatCatalog(directory: string): CatalogStorage {
       try {
         {
           await using file = await open(temp, 'wx', 0o600);
-          const rows = metadataRows(db, signal);
+          const rows = metadataRows(db, signal, directory);
           try {
             let next = await rows.next();
             let lines: string[] = [];
