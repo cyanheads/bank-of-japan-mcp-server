@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -50,10 +50,10 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 ### `boj_search_series` <sub>tool</sub>
 
-- Each word in `query` can match part of a series code or its English or Japanese metadata. An exact bare code ranks first. Filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
+- Each word in `query` can match part of a series code or its English or Japanese metadata. Exact codes rank first. Next come whole words in the English name (including a plural `s`), then word starts in the English name or category, then other substring matches. Within each tier, results follow database code and BOJ row order. Filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
 - Pass a returned `qualified_code`, such as `FM08'FXERD01`, directly to `boj_get_series_observations`. Both tools accept the typographic separators `’` and `＇` in qualified codes.
 - Unscoped searches leave out the Tankan database (`CO`) and report its matches in `excluded_co_matches`; set `db: "CO"` to search it, or use `boj_get_tankan`
-- On a cold catalog, a `db`-scoped search loads only that database, while an unscoped search returns `status: "catalog_loading"` with the `ready` and `missing` databases until they finish. `stale` lists databases answered from an older catalog generation
+- Cold searches scoped by `db` or a qualified code wait up to 20 seconds for that database. Unscoped searches report missing catalogs immediately. Retry `catalog_loading` with the same inputs while the downloads continue. `stale` lists databases served from an older generation.
 
 ---
 
@@ -70,6 +70,7 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 ### `boj_get_tankan` <sub>tool</sub>
 
 - `{}` returns the business conditions DI (item `601`) for large manufacturers and nonmanufacturers, actual and forecast. `item`, `industries`, `sizes`, `horizons`, `series_type`, `frequency`, `aggregation`, and `detail_item` take BOJ codes or the published labels from `boj_list_reference` topic `tankan_codes`
+- On `invalid_tankan_dimension`, check `value` and `candidates`. Up to five matching labels include their codes and any codebook group. Use `total_candidates` to tell when to browse the full dimension.
 - Same date window, cursors, and staging as `boj_get_series_observations`, with `series_limit` defaulting to 4 (cap 25); each series carries its decoded `dimensions`
 - For an unavailable selection, use a complete `aggregation`, `frequency`, and `series_type` tuple from `availableCombinations`. `availableAggregations` lists choices when changing aggregation alone resolves the selection. Check `discontinuedFrequencies` for historical coverage and `availableSeriesTypes` for alternatives at the requested frequency. For example, the predicted USD/JPY survey rate uses series type `D` (Average). Set `include_discontinued: true` to include discontinued series.
 
@@ -115,11 +116,12 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 BOJ-specific:
 
-- A local catalog of series metadata for all 50 databases, kept in SQLite (or a flat-file cache where no SQLite binding loads) and filled one database at a time on first use. During a download, allow disk space in the catalog directory for one decompressed metadata export alongside the published catalog
+- SQLite or a portable flat-file cache stores each database on first use. A scoped request can load its database alongside a background load. Allow room for two decompressed metadata exports alongside the published catalog.
 - One queue paces every BOJ request, catalog downloads included, at least 2 seconds apart, so loading the whole catalog cold takes a while
 - BOJ republishes its catalog at 09:00 JST (00:00 UTC). The HTTP server refreshes the local copy daily at 00:01 UTC, and a result answered from a copy older than the current BOJ day names those databases in `stale`
 - Native installs (npm, Docker) stage observation windows in DuckDB for SQL; the Claude Desktop `.mcpb` bundle runs with the canvas off and continues observations inline
 - BOJ's API carries no Japanese Government Bond yields and no announced policy target. `boj_list_reference` topic `coverage_gaps` points to the [Ministry of Finance JGB yield series](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm) and the [BOJ Monetary Policy Meetings archive](https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm)
+- For Japan’s CPI and GDP, `coverage_gaps` links to the [Statistics Bureau of Japan](https://www.stat.go.jp/english/data/cpi/index.html) and the [Cabinet Office’s national accounts](https://www.esri.cao.go.jp/en/sna/menu.html). A search for `consumer price index` can match rows in BOJ’s Corporate Goods Price Index.
 
 Agent-friendly output:
 

@@ -1189,6 +1189,86 @@ it('resumes between native date partitions and crosses their boundary during inl
   ]);
 });
 
+it('resolves exact Tankan codes, aliases and shared labels before reporting a later invalid value', async () => {
+  const result = await runToolContract(
+    bojGetTankan,
+    {
+      item: 'business CONDITIONS',
+      industries: ['manufacturers', '1180', 'Motor vehicles'],
+      sizes: ['all'],
+      horizons: ['Forecast'],
+      series_type: 'DI',
+      frequency: 'ANNUAL(MAR)',
+      aggregation: 'simple',
+      detail_item: 'no such detail',
+    },
+    contract,
+  );
+  expectToolError(result, 'invalid_tankan_dimension', 'dimension detail_item');
+  expect(result.structuredContent).toMatchObject({ error: { data: { dimension: 'detail_item' } } });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  [
+    { industries: ['1000', '2000', 'Motor vehicle'] },
+    'industry',
+    'Motor vehicle',
+    [{ code: '1180', label: 'Motor vehicles' }],
+  ],
+  [
+    { item: '(discontinued)Number of Employees' },
+    'item',
+    '(discontinued)Number of Employees',
+    [
+      { code: '019', label: '(discontinued)Number of Employees', group: 'Quarterly Data' },
+      { code: '618', label: '(discontinued)Number of Employees', group: 'Forecast Judgements' },
+    ],
+  ],
+  [{ sizes: ['motor vehicle'] }, 'size', 'motor vehicle', []],
+  [{ horizons: ['   '] }, 'horizon', '   ', []],
+] satisfies [TankanCall, string, string, { code: string; label: string; group?: string }[]][])(
+  'identifies a rejected Tankan value and suggests only labels in %s',
+  async (input, dimension, value, candidates) => {
+    const result = await runToolContract(bojGetTankan, input, contract);
+    expectToolError(result, 'invalid_tankan_dimension', `dimension ${dimension}`);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { dimension, value, candidates } },
+    });
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain(JSON.stringify(value));
+    for (const candidate of candidates) {
+      expect(text).toContain(candidate.code);
+      expect(text).toContain(candidate.label);
+      if ('group' in candidate) expect(text).toContain(candidate.group);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('discloses more matching Tankan labels beyond the first five', async () => {
+  const result = await runToolContract(bojGetTankan, { item: 'fixed investment' }, contract);
+  expectToolError(result, 'invalid_tankan_dimension', 'dimension item');
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      data: {
+        value: 'fixed investment',
+        total_candidates: 8,
+        candidates: [
+          { code: '109', group: 'Annual Projections' },
+          { code: '162' },
+          { code: '164' },
+          { code: '110' },
+          { code: '514', group: 'Overseas Business Activities' },
+        ],
+      },
+    },
+  });
+  expect(result.content[0]).toMatchObject({ text: expect.stringContaining('5 of 8') });
+});
+
 it('resolves all four Tankan headlines and distinguishes levels from reporting-company counts', async () => {
   const headlines = [
     'TK99F1000601GCQ01000',

@@ -7,6 +7,8 @@ import {
   type MirrorRow,
   type SqliteMirrorStoreSpec,
   type SqlValue,
+  type SyncContext,
+  type SyncPage,
   sqliteMirrorStore,
 } from '@cyanheads/mcp-ts-core/mirror';
 import {
@@ -18,6 +20,8 @@ import {
   generationSchema,
   matchesFrequency,
   refreshDay,
+  type SearchRanks,
+  searchRank,
   searchText,
   toCatalogRow,
 } from './boj-catalog-model.js';
@@ -43,6 +47,10 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
     filter.headers ? "r.code = ''" : "r.code <> ''",
   ];
   const params: SqlValue[] = [generation.db, generation.id];
+  if (filter.ordinals) {
+    where.push('r.ordinal IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(filter.ordinals));
+  }
   if (filter.codes) {
     where.push('r.code IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(filter.codes));
@@ -199,81 +207,169 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       }
     }
   }
-  let pending: { db: string; force: boolean; checkpoint?: string | undefined } | undefined;
-  const mirror = defineMirror({
-    name: 'boj-catalog',
-    store,
-    async *sync({ signal, cursor }) {
-      if (!pending) throw new Error('Catalog sync has no database.');
-      const { db, force, checkpoint } = pending;
-      const previous = generation(db);
-      if (force || !previous || refreshDay(Date.parse(previous.refreshedAt)) !== refreshDay()) {
-        // All stored generation IDs are nonempty UUIDs, including unpublished ones.
-        yield* sweep(db, previous?.id ?? '', signal, cursor);
-        const id = randomUUID();
-        const rows = metadataRows(db, signal, directory);
-        const frequencies = new Set<string>();
-        let count = 0;
-        let batch: MirrorRow[] = [];
-        try {
-          let next = await rows.next();
-          while (!next.done) {
-            const row = toCatalogRow(db, next.value);
-            if (row.code) {
-              count++;
-              frequencies.add(row.frequency);
-            }
-            const [layer1 = 0, layer2 = 0, layer3 = 0, layer4 = 0, layer5 = 0] = row.layer;
-            batch.push({
-              id: row.code
-                ? `${db}:${id}:series:${row.code}/${row.ordinal}`
-                : `${db}:${id}:layer:${row.layer.join('.')}/${row.ordinal}`,
-              db,
-              generation: id,
-              code: row.code,
-              frequency: row.frequency,
-              ordinal: row.ordinal,
-              layer1,
-              layer2,
-              layer3,
-              layer4,
-              layer5,
-              discontinued: Number(row.discontinued),
-              search: row.code ? searchText(row) : null,
-              payload: JSON.stringify(row),
-            });
-            if (batch.length === BATCH_SIZE) {
-              yield { records: batch };
-              await setImmediate(undefined, { signal });
-              batch = [];
-            }
-            next = await rows.next();
+  async function* ingest(
+    db: string,
+    force: boolean,
+    checkpoint: string | undefined,
+    { signal, cursor }: SyncContext,
+  ): AsyncGenerator<SyncPage> {
+    const previous = generation(db);
+    if (force || !previous || refreshDay(Date.parse(previous.refreshedAt)) !== refreshDay()) {
+      // All stored generation IDs are nonempty UUIDs, including unpublished ones.
+      yield* sweep(db, previous?.id ?? '', signal, cursor);
+      const id = randomUUID();
+      const rows = metadataRows(db, signal, directory);
+      const frequencies = new Set<string>();
+      let count = 0;
+      let batch: MirrorRow[] = [];
+      try {
+        let next = await rows.next();
+        while (!next.done) {
+          const row = toCatalogRow(db, next.value);
+          if (row.code) {
+            count++;
+            frequencies.add(row.frequency);
           }
-          const summary = {
+          const [layer1 = 0, layer2 = 0, layer3 = 0, layer4 = 0, layer5 = 0] = row.layer;
+          batch.push({
+            id: row.code
+              ? `${db}:${id}:series:${row.code}/${row.ordinal}`
+              : `${db}:${id}:layer:${row.layer.join('.')}/${row.ordinal}`,
             db,
-            id,
-            publication: next.value,
-            refreshedAt: new Date().toISOString(),
-            count,
-            frequencies: [...frequencies].sort(),
-          };
-          yield {
-            records: [
-              ...batch,
-              { id: db, db, generation: id, ordinal: 0, payload: JSON.stringify(summary) },
-            ],
-            cursor: db,
-          };
-        } finally {
-          await rows.return('');
+            generation: id,
+            code: row.code,
+            frequency: row.frequency,
+            ordinal: row.ordinal,
+            layer1,
+            layer2,
+            layer3,
+            layer4,
+            layer5,
+            discontinued: Number(row.discontinued),
+            search: row.code ? searchText(row) : null,
+            payload: JSON.stringify(row),
+          });
+          if (batch.length === BATCH_SIZE) {
+            yield { records: batch };
+            await setImmediate(undefined, { signal });
+            batch = [];
+          }
+          next = await rows.next();
         }
+        const summary = {
+          db,
+          id,
+          publication: next.value,
+          refreshedAt: new Date().toISOString(),
+          count,
+          frequencies: [...frequencies].sort(),
+        };
+        yield {
+          records: [
+            ...batch,
+            { id: db, db, generation: id, ordinal: 0, payload: JSON.stringify(summary) },
+          ],
+          cursor: db,
+        };
+      } finally {
+        await rows.return('');
       }
-      const current = generation(db);
-      if (!current) throw new Error('Catalog sync completed without a generation marker.');
-      yield* sweep(db, current.id, signal, db);
-      if (checkpoint) yield { records: [], cursor: db, checkpoint };
-    },
-  });
+    }
+    const current = generation(db);
+    if (!current) throw new Error('Catalog sync completed without a generation marker.');
+    yield* sweep(db, current.id, signal, db);
+    if (checkpoint) yield { records: [], cursor: db, checkpoint };
+  }
+
+  /**
+   * One mirror run owns the lease, cursor and checkpoint. Interleave independent
+   * producers inside it, pulling each next page only after the previous commit.
+   * Wake the writer on arrival instead of racing every page against a slow fetch.
+   */
+  type Load = {
+    pages: (ctx: SyncContext) => AsyncGenerator<SyncPage>;
+    done: PromiseWithResolvers<void>;
+  };
+  function batch(first: Load, signal: AbortSignal) {
+    const loads = new Set([first]);
+    const readers = new Map<Load, AsyncGenerator<SyncPage>>();
+    const events: { load: Load; result: IteratorResult<SyncPage> | { error: unknown } }[] = [];
+    let wake = Promise.withResolvers<void>();
+    let accepting = true;
+    function pull(load: Load, reader: AsyncGenerator<SyncPage>) {
+      const report = (result: IteratorResult<SyncPage> | { error: unknown }) => {
+        events.push({ load, result });
+        wake.resolve();
+      };
+      return reader.next().then(report, (error: unknown) => report({ error }));
+    }
+    const stop = new AbortController();
+    const mirror = defineMirror({
+      name: 'boj-catalog',
+      store,
+      async *sync(ctx) {
+        const context = { ...ctx, signal: AbortSignal.any([ctx.signal, stop.signal]) };
+        const pulls = new Map<Load, Promise<void>>();
+        try {
+          while (loads.size) {
+            for (const load of loads) {
+              if (pulls.has(load)) continue;
+              const reader = readers.get(load) ?? load.pages(context);
+              readers.set(load, reader);
+              pulls.set(load, pull(load, reader));
+            }
+            const event = events.shift();
+            if (!event) {
+              await wake.promise;
+              wake = Promise.withResolvers<void>();
+              continue;
+            }
+            const { load, result } = event;
+            pulls.delete(load);
+            if ('error' in result || result.done) {
+              readers.delete(load);
+              if (loads.size === 1) {
+                if ('error' in result) throw result.error;
+                return;
+              }
+              loads.delete(load);
+              if ('error' in result) load.done.reject(result.error);
+              else load.done.resolve();
+            } else {
+              yield result.value;
+              context.cursor = result.value.cursor;
+            }
+          }
+        } finally {
+          accepting = false;
+          stop.abort();
+          await Promise.allSettled(
+            Array.from(readers.values(), (reader) => reader.return(undefined)),
+          );
+        }
+      },
+    });
+    const finished = mirror.runSync({ mode: 'refresh', signal }).then(
+      () => {
+        current = undefined;
+        for (const load of loads) load.done.resolve();
+      },
+      (error: unknown) => {
+        current = undefined;
+        for (const load of loads) load.done.reject(error);
+      },
+    );
+    return {
+      finished,
+      join(load: Load, lifecycle: AbortSignal) {
+        if (!accepting || lifecycle !== signal) return false;
+        loads.add(load);
+        wake.resolve();
+        return true;
+      },
+    };
+  }
+  let current: ReturnType<typeof batch> | undefined;
   return {
     generation,
     exists(snapshot, layer, signal) {
@@ -340,6 +436,21 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
         };
       });
     },
+    rank(snapshot, filter, signal) {
+      signal.throwIfAborted();
+      return handle.transaction(() => {
+        if (generation(snapshot.db)?.id !== snapshot.id) throw generationChanged();
+        const { sql, params } = selector(snapshot, filter);
+        const matches = handle
+          .prepare<{ ordinal: number; name: string; category: string }>(
+            `SELECT r.ordinal, json_extract(r.payload, '$.name') AS name, json_extract(r.payload, '$.category') AS category ${sql} ORDER BY r.ordinal`,
+          )
+          .all(...params);
+        const ranks: SearchRanks = { whole: [], prefix: [], substring: [] };
+        for (const row of matches) ranks[searchRank(row, filter.tokens)].push(row.ordinal);
+        return ranks;
+      });
+    },
     select(snapshot, filter, limit, offset, signal) {
       signal.throwIfAborted();
       return handle.transaction(() => {
@@ -365,12 +476,13 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       });
     },
     async replace(db, signal, force, checkpoint) {
-      pending = { db, force, checkpoint };
-      try {
-        await mirror.runSync({ mode: 'refresh', signal });
-      } finally {
-        pending = undefined;
-      }
+      const load: Load = {
+        pages: (ctx) => ingest(db, force, checkpoint, ctx),
+        done: Promise.withResolvers<void>(),
+      };
+      while (current && !current.join(load, signal)) await current.finished;
+      current ??= batch(load, signal);
+      return load.done.promise;
     },
     async verify() {
       // FTS5's PRAGMA integrity hook can read cached segments replaced by another connection.
@@ -403,6 +515,6 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
         }
       }, 'immediate');
     },
-    close: () => mirror.close(),
+    close: () => store.close(),
   };
 }

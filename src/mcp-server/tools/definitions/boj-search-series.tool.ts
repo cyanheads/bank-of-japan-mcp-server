@@ -28,7 +28,14 @@ import {
   staleSchema,
 } from '../boj-schemas.js';
 
-const CODE_FRAGMENT_GENERATION = 'code-fragments:';
+// A continuation must use both the match set and the order that produced its offset.
+function textOrder(generation: string | undefined) {
+  if (generation === undefined) return 'ranked';
+  for (const order of ['ranked', 'code-fragments'] as const) {
+    if (generation.startsWith(`${order}:`)) return order;
+  }
+  return 'metadata';
+}
 
 export const bojSearchSeries = tool('boj_search_series', {
   description:
@@ -36,7 +43,7 @@ export const bojSearchSeries = tool('boj_search_series', {
   annotations: readAnnotations,
   input: z.object({
     query: optionalText(
-      "Bare code, qualified DB'CODE identifier or literal search words. Each word must match the code or bilingual metadata.",
+      "Bare code, qualified DB'CODE identifier or literal search words. Each word must match the code or bilingual metadata. Exact codes rank first, then whole English name words, word starts in English names or categories, and other substrings.",
     ),
     db: optionalText('BOJ database code, such as FM08 for foreign exchange.'),
     frequency: optionalText(
@@ -121,19 +128,14 @@ export const bojSearchSeries = tool('boj_search_series', {
         ? selectionKey(input.query)
         : undefined;
     const position = readPosition(input.cursor, selection, legacy);
-    const textQuery = Boolean(query && !qualified);
-    // Keep existing text cursor chains on the match set that produced their offsets.
-    const metadataOnly =
-      textQuery &&
-      position.generation !== undefined &&
-      !position.generation.startsWith(CODE_FRAGMENT_GENERATION);
+    const order = query && !qualified ? textOrder(position.generation) : undefined;
     const result = await getCatalog().search(
       {
         ...(query && { query }),
         ...(db && { db }),
         ...(frequency && { frequency }),
         activeOnly: input.active_only,
-        metadataOnly,
+        ...(order && { order }),
         limit,
         offset: position.offset,
       },
@@ -156,9 +158,7 @@ export const bojSearchSeries = tool('boj_search_series', {
         hint: catalogHint(result.status),
       };
     const generation =
-      textQuery && !metadataOnly
-        ? `${CODE_FRAGMENT_GENERATION}${result.generation}`
-        : result.generation;
+      order && order !== 'metadata' ? `${order}:${result.generation}` : result.generation;
     checkGeneration(position.generation, generation, generationChanged);
     const cursor = nextPosition(
       selection,
@@ -167,12 +167,14 @@ export const bojSearchSeries = tool('boj_search_series', {
       result.total,
     );
     const hints: string[] = [];
-    if (!result.total)
+    if (!result.total) {
       hints.push(
         'Try fewer search words, omit the frequency or browse boj_list_reference with topic layers.',
       );
-    if (!result.total && input.active_only)
-      hints.push('Set active_only: false to include discontinued series.');
+      if (input.active_only) hints.push('Set active_only: false to include discontinued series.');
+      if (!db && !qualified)
+        hints.push('For sources outside BOJ, see boj_list_reference with topic coverage_gaps.');
+    }
     if (!db && (result.excludedCoMatches || result.excludedCoStatus === 'pending'))
       hints.push('Use db CO to include Tankan series or use boj_get_tankan.');
     return {

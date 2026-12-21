@@ -43,7 +43,7 @@ interface Search extends Page {
   activeOnly: boolean;
   db?: string | undefined;
   frequency?: string | undefined;
-  metadataOnly?: boolean;
+  order?: 'ranked' | 'code-fragments' | 'metadata';
   query?: string | undefined;
 }
 
@@ -76,10 +76,12 @@ interface CatalogJob {
   db: string;
   done: Promise<void>;
   force: boolean;
+  priority: boolean;
   settle: () => void;
 }
 
 const ALL_CODES = BOJ_DATABASES.map(({ code }) => code).sort();
+const SCOPED_WAIT_MS = 20_000;
 const GLOBAL_SEARCH_CODES = ALL_CODES.filter((code) => code !== 'CO');
 const TANKAN_WIRE_FREQUENCIES = ['CQ', 'FH', 'FY'] as const;
 const TANKAN_AGGREGATIONS = TANKAN_REFERENCE.filter(
@@ -155,16 +157,27 @@ function readyState(snapshots: readonly CatalogGeneration[]) {
   };
 }
 
-async function waitFor(jobs: readonly Promise<void>[], signal: AbortSignal) {
+async function waitFor(jobs: readonly Promise<void>[], signal: AbortSignal, timeoutMs?: number) {
   signal.throwIfAborted();
   let cancel: (() => void) | undefined;
   const aborted = new Promise<never>((_, reject) => {
     cancel = () => reject(signal.reason);
     signal.addEventListener('abort', cancel, { once: true });
   });
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([Promise.all(jobs), aborted]);
+    // A callback on the shared jobs would retain the caller until the last load finishes.
+    const waits: Promise<Array<void> | false>[] = [Promise.all(jobs), aborted];
+    if (timeoutMs !== undefined) {
+      waits.push(
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      );
+    }
+    return (await Promise.race(waits)) !== false;
   } finally {
+    clearTimeout(timer);
     if (cancel) signal.removeEventListener('abort', cancel);
   }
 }
@@ -190,35 +203,39 @@ export function createBojCatalog() {
   const queue: CatalogJob[] = [];
   const active = new Map<string, CatalogJob>();
   const failures = new Set<string>();
-  let running: Promise<void> | undefined;
+  const running = new Set<Promise<void>>();
 
-  async function drain() {
-    for (const job of queue.splice(0, 1)) {
-      try {
-        lifecycle.signal.throwIfAborted();
-        const store = await storage();
-        await store.replace(job.db, lifecycle.signal, job.force, job.checkpoint);
-        failures.delete(job.db);
-      } catch (error) {
-        if (
-          !lifecycle.signal.aborted &&
-          !(error instanceof McpError && error.data?.reason === 'sync_locked')
-        ) {
-          failures.add(job.db);
-        }
-      } finally {
-        active.delete(job.db);
-        job.settle();
+  async function load(job: CatalogJob) {
+    try {
+      lifecycle.signal.throwIfAborted();
+      const store = await storage();
+      await store.replace(job.db, lifecycle.signal, job.force, job.checkpoint);
+      failures.delete(job.db);
+    } catch (error) {
+      if (
+        !lifecycle.signal.aborted &&
+        !(error instanceof McpError && error.data?.reason === 'sync_locked')
+      ) {
+        failures.add(job.db);
       }
+    } finally {
+      active.delete(job.db);
+      job.settle();
     }
   }
 
   function dispatch() {
-    if (running || !queue.length) return;
-    running = drain().finally(() => {
-      running = undefined;
+    // Reserve the second slot for a caller waiting on a specific database.
+    if (running.size >= 2) return;
+    const index = queue.findIndex((job) => job.priority);
+    if (index < 0 && running.size) return;
+    const [job] = queue.splice(Math.max(0, index), 1);
+    if (!job) return;
+    const task = load(job).finally(() => {
+      running.delete(task);
       dispatch();
     });
+    running.add(task);
   }
 
   function enqueue(
@@ -232,25 +249,32 @@ export function createBojCatalog() {
       priority?: boolean;
       checkpoint?: string | undefined;
     } = {},
-  ) {
+  ): Promise<void> {
+    lifecycle.signal.throwIfAborted();
     const existing = active.get(db);
     if (existing) {
       const index = queue.indexOf(existing);
+      // An in-flight replace already captured its arguments. Revisit the
+      // published generation under the lease to persist the sweep checkpoint.
+      if (index === -1 && checkpoint) {
+        return existing.done.then(async () => {
+          if (!failures.has(db)) await enqueue(db, { checkpoint });
+        });
+      }
       if (index !== -1) {
         existing.force ||= force;
         existing.checkpoint ??= checkpoint;
-        if (priority) {
-          queue.splice(index, 1);
-          queue.unshift(existing);
+        if (priority && !existing.priority) {
+          existing.priority = true;
+          dispatch();
         }
       }
       return existing.done;
     }
     const { promise, resolve } = Promise.withResolvers<void>();
-    const job = { db, force, checkpoint, done: promise, settle: resolve };
+    const job = { db, force, checkpoint, priority, done: promise, settle: resolve };
     active.set(db, job);
-    if (priority) queue.unshift(job);
-    else queue.push(job);
+    queue.push(job);
     dispatch();
     return promise;
   }
@@ -268,18 +292,29 @@ export function createBojCatalog() {
     const jobs = codes.flatMap((db, i) => {
       const snapshot = generations[i];
       if (force || !snapshot || freshness(snapshot)) {
-        return enqueue(db, { force, priority: !global });
+        const wait = !global && (force || !snapshot);
+        const done = enqueue(db, { force, priority: wait });
+        if (wait) return done;
       }
       return [];
     });
     if (!global && (absent.length || force)) {
-      await waitFor(jobs, signal);
+      const complete = await waitFor(jobs, signal, SCOPED_WAIT_MS);
+      signal.throwIfAborted();
       const previous = generations;
       generations = await Promise.all(codes.map((db) => store.generation(db)));
       // Forced reconciliation needs fresh source evidence even if a stale snapshot exists.
       const unavailable = force
         ? codes.filter((db, i) => failures.has(db) || generations[i]?.id === previous[i]?.id)
         : [];
+      if (unavailable.length && !complete && unavailable.every((db) => active.has(db))) {
+        return {
+          status: 'catalog_loading',
+          ready: codes.filter((db) => !unavailable.includes(db)),
+          missing: unavailable,
+          failed: [],
+        } satisfies CatalogPending;
+      }
       if (unavailable.length) {
         throw serviceUnavailable(
           'Unable to refresh the BOJ catalog to reconcile the requested series.',
@@ -330,7 +365,7 @@ export function createBojCatalog() {
         frequency: input.frequency,
         exact,
         tokens,
-        ...(input.metadataOnly && { metadataOnly: true }),
+        ...(input.order === 'metadata' && { metadataOnly: true }),
       };
       const rows: SeriesMetadata[] = [];
       let remainingOffset = input.offset;
@@ -342,6 +377,29 @@ export function createBojCatalog() {
           : [undefined];
       const passes = passOrder.map((exactMode) => ({ ...filter, ...(exactMode && { exactMode }) }));
       for (const pass of passes) {
+        if (input.order === 'ranked' && pass.exactMode !== 'only' && rows.length < input.limit) {
+          const databases = [];
+          for (const snapshot of snapshots) {
+            databases.push({ snapshot, ranks: await store.rank(snapshot, pass, signal) });
+          }
+          // Rank globally, then keep database and publication order inside each tier.
+          for (const tier of ['whole', 'prefix', 'substring'] as const) {
+            for (const { snapshot, ranks } of databases) {
+              const matches = ranks[tier];
+              const ordinals = matches.slice(
+                remainingOffset,
+                remainingOffset + input.limit - rows.length,
+              );
+              if (ordinals.length) {
+                const page = await store.select(snapshot, { ordinals }, ordinals.length, 0, signal);
+                rows.push(...page.rows);
+              }
+              total += matches.length;
+              remainingOffset = Math.max(0, remainingOffset - matches.length);
+            }
+          }
+          continue;
+        }
         for (const snapshot of snapshots) {
           const page = await store.select(
             snapshot,
@@ -696,7 +754,7 @@ export function createBojCatalog() {
         active.delete(job.db);
         job.settle();
       }
-      await running;
+      await Promise.all(running);
       if (backend) await (await backend).close();
     },
   };

@@ -64,6 +64,7 @@ export interface CatalogFilter {
   headers?: boolean;
   layer?: readonly LayerPosition[];
   metadataOnly?: boolean;
+  ordinals?: readonly number[];
   tokens?: readonly string[];
   uniqueCodes?: boolean;
 }
@@ -93,6 +94,11 @@ export interface CatalogStorage {
     signal: AbortSignal,
   ): boolean | Promise<boolean>;
   generation(db: string): CatalogGeneration | undefined | Promise<CatalogGeneration | undefined>;
+  rank(
+    snapshot: CatalogGeneration,
+    filter: CatalogFilter & { tokens: readonly string[] },
+    signal: AbortSignal,
+  ): SearchRanks | Promise<SearchRanks>;
   replace(db: string, signal: AbortSignal, force: boolean, checkpoint?: string): Promise<void>;
   select(
     generation: CatalogGeneration,
@@ -119,6 +125,31 @@ export function refreshDay(at = Date.now()): string {
 /** NFKC folds full-width forms while literal matching preserves punctuation. */
 export function normalizeSearch(value: string): string {
   return value.normalize('NFKC').toLowerCase();
+}
+
+/** Keep just the ordinals until the page boundaries are known across all databases. */
+export type SearchRanks = { whole: number[]; prefix: number[]; substring: number[] };
+
+function searchWords(value: string) {
+  return normalizeSearch(value).match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
+}
+
+/** Rank only rows already matched by the literal predicate. No query text becomes a pattern. */
+export function searchRank(
+  { name, category }: Pick<CatalogRow, 'name' | 'category'>,
+  tokens: readonly string[],
+): keyof SearchRanks {
+  const words = searchWords(name);
+  if (tokens.every((token) => words.some((word) => word === token || word === `${token}s`)))
+    return 'whole';
+  const categories = searchWords(category);
+  return tokens.every(
+    (token) =>
+      words.some((word) => word.startsWith(token)) ||
+      categories.some((word) => word.startsWith(token)),
+  )
+    ? 'prefix'
+    : 'substring';
 }
 
 export function searchText(row: CatalogRow): string {

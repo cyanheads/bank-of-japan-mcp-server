@@ -21,6 +21,7 @@ import {
 } from '../boj-observation-schemas.js';
 import { optionalText } from '../boj-schemas.js';
 
+const CANDIDATE_LIMIT = 5;
 const aliases: Partial<Record<TankanDimension, Record<string, string>>> = {
   size: { large: '1', medium: '2', small: '3', all: '0' },
   series_type: {
@@ -49,21 +50,33 @@ function selector(dimension: TankanDimension, input: string) {
   const shortcuts = aliases[dimension];
   const shortcut = shortcuts && Object.hasOwn(shortcuts, key) ? shortcuts[key] : undefined;
   if (shortcut !== undefined) return shortcut;
-  const candidates = [
-    ...new Set(
-      TANKAN_REFERENCE.filter(
-        (entry) =>
-          entry.dimension === dimension &&
-          (entry.code.toLowerCase() === key || entry.label.toLowerCase() === key),
-      ).map((entry) => entry.code),
-    ),
-  ];
-  if (candidates.length === 1 && candidates[0]) return candidates[0];
+  const entries = TANKAN_REFERENCE.filter((entry) => entry.dimension === dimension);
+  const exact = entries.filter(
+    ({ code, label }) => code.toLowerCase() === key || label.toLowerCase() === key,
+  );
+  // The same label can denote one code across several groups, or distinct codes.
+  const first = exact[0];
+  if (first && exact.every((entry) => entry.code === first.code)) return first.code;
+  const matches = key ? entries.filter(({ label }) => label.toLowerCase().includes(key)) : [];
+  const candidates = matches.slice(0, CANDIDATE_LIMIT).map(({ code, label, group }) => ({
+    code,
+    label,
+    ...(group && { group }),
+  }));
+  const suggestions = candidates.map(
+    ({ code, label, group }) => `${code} ${label}${group ? ` (${group})` : ''}`,
+  );
+  const summary = candidates.length
+    ? ` Matching labels (${candidates.length} of ${matches.length}): ${suggestions.join('; ')}.`
+    : '';
   throw validationError(
-    `Choose a published ${dimension} code from boj_list_reference with topic tankan_codes and dimension ${dimension}.`,
+    `Tankan ${dimension} ${JSON.stringify(input)} does not identify a single code.${summary}`,
     {
       reason: 'invalid_tankan_dimension',
       dimension,
+      value: input,
+      candidates,
+      total_candidates: matches.length,
       recovery: {
         hint: `Use boj_list_reference with topic tankan_codes and dimension ${dimension} to find a published code.`,
       },

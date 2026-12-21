@@ -95,10 +95,10 @@ it('keeps exact precedence, mixed tokens, and terminal pages on both result surf
   const first = await search(query);
   expect(first).toMatchObject({ total: 3, series: [{ code: 'FXERD' }], has_more: true });
   const second = await search({ ...query, cursor: first.next_cursor ?? '' });
-  expect(second).toMatchObject({ total: 3, series: [{ code: 'AA-FXERD' }], has_more: true });
+  expect(second).toMatchObject({ total: 3, series: [{ code: 'DUP' }], has_more: true });
   expect(await search({ ...query, cursor: second.next_cursor ?? '' })).toMatchObject({
     total: 3,
-    series: [{ code: 'DUP' }],
+    series: [{ code: 'AA-FXERD' }],
     next_cursor: null,
   });
   for (const token of ['e.u.', '日本語']) {
@@ -198,6 +198,10 @@ it('backfills the code trigram index on an existing catalog, preserving its gene
       expect.stringMatching(/SEARCH catalog USING (COVERING )?INDEX catalog_db_generation_idx/),
     );
   }
+  expect(await search({ db: 'FM08', query: 'fxerd', limit: 3 })).toMatchObject({
+    total: 3,
+    series: [{ code: 'FXERD' }, { code: 'DUP' }, { code: 'AA-FXERD' }],
+  });
   // An older connection continues writing the same catalog table after migration.
   handle.prepare("UPDATE catalog SET code = 'WRITTEN-OLD' WHERE db = 'FM08' AND ordinal = 1").run();
   expect(
@@ -316,12 +320,12 @@ it('holds the lease through pre-cleanup and keeps published cursors valid on can
     await expect(competitor.replace('FM08', signal, true)).rejects.toMatchObject({
       data: { reason: 'sync_locked' },
     });
-    expect(await search(page)).toMatchObject({ series: [{ code: 'AA-FXERD' }] });
+    expect(await search(page)).toMatchObject({ series: [{ code: 'DUP', ordinal: 3 }] });
     abort.abort();
     continueFetch.resolve(metadataResponse('FM08', sample));
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect(await catalog.generation('FM08')).toEqual(published);
-    expect(await search(page)).toMatchObject({ series: [{ code: 'AA-FXERD' }] });
+    expect(await search(page)).toMatchObject({ series: [{ code: 'DUP', ordinal: 3 }] });
     response = (db) => metadataResponse(db, sample);
     await catalog.replace('FM08', signal, true);
     expectToolError(

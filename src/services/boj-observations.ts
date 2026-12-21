@@ -252,7 +252,12 @@ async function collectPage(spool: Spool, request: ObservationRequest, signal: Ab
     if (refreshed.status !== 'ready')
       throw serviceUnavailable(
         'Cannot reconcile this series against the BOJ catalog. Retry the request.',
-        { reason: refreshed.status },
+        {
+          reason: refreshed.status,
+          ready: refreshed.ready,
+          missing: refreshed.missing,
+          failed: refreshed.failed,
+        },
       );
     const refreshedSeries = refreshed.rows[0];
     const original = spool.byCode.get(code);

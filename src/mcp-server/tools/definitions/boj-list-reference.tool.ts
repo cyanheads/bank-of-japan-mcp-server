@@ -84,6 +84,18 @@ const coverage = [
     url: 'https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm',
     description: POLICY_GUIDELINE,
   },
+  {
+    name: 'Consumer Price Index',
+    url: 'https://www.stat.go.jp/english/data/cpi/index.html',
+    description:
+      'The Statistics Bureau of Japan publishes the CPI. BOJ’s Corporate Goods Price Index measures prices of goods traded between businesses.',
+  },
+  {
+    name: 'GDP and national accounts',
+    url: 'https://www.esri.cao.go.jp/en/sna/menu.html',
+    description:
+      'The Cabinet Office’s Economic and Social Research Institute publishes Japan’s gross domestic product (GDP) and national accounts.',
+  },
 ];
 const item = z
   .object({

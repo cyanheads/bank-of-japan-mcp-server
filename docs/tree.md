@@ -1,6 +1,6 @@
 # bank-of-japan-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 07:38:15
+Generated on: 2026-12-21 04:14:48
 
 ```text
 bank-of-japan-mcp-server/
@@ -183,6 +183,7 @@ bank-of-japan-mcp-server/
 │   ├── helpers/
 │   │   └── boj-fixtures.ts
 │   ├── integration/
+│   │   ├── boj-catalog-loading.test.ts
 │   │   ├── boj-catalog-sqlite.test.ts
 │   │   ├── boj-dataframe.test.ts
 │   │   ├── boj-discovery.test.ts
@@ -219,6 +220,7 @@ bank-of-japan-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

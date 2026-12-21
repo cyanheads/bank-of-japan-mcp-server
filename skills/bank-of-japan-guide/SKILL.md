@@ -4,28 +4,28 @@ description: Use boj_* tools when researching published Bank of Japan statistics
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
 
-Use this keyless server for BOJ Time-Series Data Search. For a Monetary Policy Meeting guideline or Japanese government bond yields, use the official sources linked by `boj_list_reference` under `coverage_gaps`.
+Use this keyless server for BOJ Time-Series Data Search. For Japan’s CPI, GDP and national accounts, a Monetary Policy Meeting guideline or Japanese government bond yields, use the official sources linked by `boj_list_reference` under `coverage_gaps`.
 
 ## Identifiers
 
 - Get database codes from `boj_list_reference` (`databases`) and series identifiers from `boj_search_series`. Copy `qualified_code` exactly, including its database prefix, apostrophe and any `@` in the code. A qualified code needs only its named database. Bare Tankan identifiers resolve in CO, and other bare identifiers need all 49 non-CO catalogs. Qualify an ambiguous identifier using the returned choices.
 - For a branch, copy the returned `path` from a header in the same database's `layers` topic. Use the parent path to browse immediate child headers. A ready empty child page can still contain series. Pass that path and a native frequency to `boj_get_series_observations`. When starting from a series row’s five-position `layer`, drop trailing zeros first.
-- Get Tankan selector codes from `tankan_codes`, filtering by dimension. The codebook identifies individual selectors. `boj_get_tankan` checks the requested combinations against the CO catalog and returns each matched `qualified_code` and its decoded dimensions.
+- Get Tankan selector codes from `tankan_codes`, filtering by dimension. On `invalid_tankan_dimension`, check the rejected `value` against `candidates`. Match the codebook group to your survey item before retrying with a code. `boj_get_tankan` checks the requested combinations against the CO catalog and returns each matched `qualified_code` and its decoded dimensions.
 
 ## Gates
 
-- Before reporting an absent series, require `ready` for the relevant catalog. Retry `catalog_loading` with the same inputs. For `catalog_unavailable` or a `stale` entry, qualify any absence by the catalog's availability or vintage. An unscoped search excludes CO even when the omitted count is known. Search CO directly for Tankan and turn off `active_only` when looking for discontinued series.
+- Before reporting an absent series, require `ready` for the relevant catalog. A scoped call can return `catalog_loading` after 20 seconds. The load continues, so retry with the same inputs. For `catalog_unavailable` or a `stale` entry, qualify any absence by the catalog's availability or vintage. An unscoped search excludes CO even when the omitted count is known. Search CO directly for Tankan and turn off `active_only` when looking for discontinued series.
 - Before reporting an observation gap, distinguish a confirmed unknown code, an unprocessed or deferred code, a resolved empty date window, a dated null and a numeric zero. A `collecting` response gives progress only. Read `recorded_start` and `recorded_end` in the series’ native frequency. For example, a quarterly `end` of `202603` is `2026-Q3`. The catalog's recorded range can lag the export. Use completed window counts and exported observations for claims about the requested window.
 - Before comparing Tankan series, verify the same measure and survey dimensions. If a combination is unavailable, choose a complete tuple from `availableCombinations`. Copy its aggregation, frequency and series type together. Check `discontinuedFrequencies` when researching historical coverage. An alternative type can measure something different, such as reporting-company counts instead of a yen level. An available series can still have an empty date window.
 
 ## Core chain
 
-For known measures, start with a database-scoped search. Search words are literal and whitespace-separated. Each can match a code fragment or metadata, and all must match. Try fewer terms or a short Japanese substring if a translation yields nothing. To browse the published classification, start at a database's root layers and walk into its child paths. Pass the chosen identifiers or branch to `boj_get_series_observations`. If a branch has no series at the selected frequency, check the returned `available_frequencies` before changing the path.
+For known measures, start with a database-scoped search. Search words are literal and whitespace-separated. Each can match a code fragment or metadata, and all must match. English name words outrank partial matches. Check the measure before using the first hit, especially for `consumer price index`, which can match corporate goods prices. Try fewer terms or a short Japanese substring if a translation yields nothing. To browse the published classification, start at a database's root layers and walk into its child paths. Pass the chosen identifiers or branch to `boj_get_series_observations`. If a branch has no series at the selected frequency, check the returned `available_frequencies` before changing the path.
 
 Keep date bounds and reported periods in context with each series' native frequency. ISO date bounds are inclusive dates for daily and weekly series. For monthly and coarser series, an ISO date maps to its containing period. For FY and FH, the year begins in April, so January 2025 belongs to FY 2024 and FH `2024-H2`. Use the reference frequency topic to distinguish calendar and fiscal labels and to check the weekday of a weekly series. `W` matches all weekly variants.
 

@@ -238,9 +238,9 @@ it.each(['SQLite', 'portable'])(
     await closeCatalog();
     const input = { db: 'FM08', query: 'ＦＸＥＲＤ exchange', limit: 1 };
     const first = await search(input);
-    expect(first).toMatchObject({ total: 3, series: [{ code: 'FXERD01' }], has_more: true });
+    expect(first).toMatchObject({ total: 3, series: [{ code: 'OTHER' }], has_more: true });
     const second = await search({ ...input, cursor: first.next_cursor ?? '' });
-    expect(second).toMatchObject({ total: 3, series: [{ code: 'OTHER' }], has_more: true });
+    expect(second).toMatchObject({ total: 3, series: [{ code: 'FXERD01' }], has_more: true });
     expect(await search({ ...input, cursor: second.next_cursor ?? '' })).toMatchObject({
       total: 3,
       series: [{ code: 'FXERD02' }],
@@ -293,6 +293,30 @@ it('suggests including discontinued series only on an empty active-only result',
   expect(fetched).toEqual(['FM08']);
 });
 
+it('continues code-fragment cursors in source order across a name and code collision', async () => {
+  publishedRows = [
+    metadataRow('RATE'),
+    metadataRow('RATE-X', { NAME_OF_TIME_SERIES: 'Corporate' }),
+    metadataRow('OTHER', { NAME_OF_TIME_SERIES: 'Call rate' }),
+  ];
+  const browse = await search({ db: 'FM08', limit: 1 });
+  const [version, , generation] = JSON.parse(
+    Buffer.from(browse.next_cursor ?? '', 'base64url').toString(),
+  );
+  const selection = fingerprint(['search', 'rate', 'FM08', undefined, true, 1]);
+  const cursor = Buffer.from(
+    JSON.stringify([version, selection, `code-fragments:${generation}`, 1]),
+  ).toString('base64url');
+  const input = { db: 'FM08', query: 'rate', limit: 1 };
+  const second = await search({ ...input, cursor });
+  expect(second).toMatchObject({ total: 3, series: [{ code: 'RATE-X' }] });
+  expect(await search({ ...input, cursor: second.next_cursor ?? '' })).toMatchObject({
+    total: 3,
+    series: [{ code: 'OTHER' }],
+    next_cursor: null,
+  });
+});
+
 it('continues a pre-upgrade text cursor with its original match set', async () => {
   publishedRows = [
     metadataRow('TEXT-A', { NAME_OF_TIME_SERIES: 'FXERD exchange' }),
@@ -319,9 +343,14 @@ it('continues a pre-upgrade text cursor with its original match set', async () =
   });
   const newPage = await search(input);
   expect(newPage).toMatchObject({ total: 4, series: [{ code: 'TEXT-A' }], has_more: true });
-  expect(await search({ ...input, cursor: newPage.next_cursor ?? '' })).toMatchObject({
+  const second = await search({ ...input, cursor: newPage.next_cursor ?? '' });
+  expect(second).toMatchObject({ total: 4, series: [{ code: 'TEXT-B' }] });
+  const third = await search({ ...input, cursor: second.next_cursor ?? '' });
+  expect(third).toMatchObject({ total: 4, series: [{ code: 'TEXT-C' }] });
+  expect(await search({ ...input, cursor: third.next_cursor ?? '' })).toMatchObject({
     total: 4,
     series: [{ code: 'FXERD01' }],
+    next_cursor: null,
   });
 });
 
@@ -434,6 +463,83 @@ it('loads one database on demand, paginates bilingual literal matches, and prese
     }),
     'invalid_cursor',
   );
+});
+
+it.each(['SQLite', 'portable'])(
+  'ranks every occurrence across databases on %s without changing the match set',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('FIRST', { NAME_OF_TIME_SERIES: 'Corporate', NOTES: 'call' }),
+      metadataRow('PREFIX', { NAME_OF_TIME_SERIES: 'Callback', CATEGORY: 'Rates' }),
+      metadataRow('DUP', { NAME_OF_TIME_SERIES: 'Call rates', LAYER2: 1 }),
+      metadataRow('DUP', { NAME_OF_TIME_SERIES: '_Call rate (overnight)', LAYER2: 2 }),
+      metadataRow('CALL', { NAME_OF_TIME_SERIES: 'Rates' }),
+      metadataRow('OLD', { NAME_OF_TIME_SERIES: '(Discontinued) Call rates' }),
+      metadataRow('HALF', { NAME_OF_TIME_SERIES: 'Recall' }),
+    ];
+    md09Rows = [
+      metadataRow('FULL', { NAME_OF_TIME_SERIES: 'ＣＡＬＬ／Ｒａｔｅ' }),
+      metadataRow('CATS', { NAME_OF_TIME_SERIES: 'Monthly', CATEGORY: 'Call rate' }),
+    ];
+    await getCatalog().refresh(new AbortController().signal);
+    const input = { query: 'call rate', limit: 2 };
+    let page = await search(input);
+    const occurrences: [string, number][] = [];
+    for (let turn = 0; turn < 4; turn++) {
+      expect(page).toMatchObject({ total: 7, excluded_co_matches: 5, has_more: turn < 3 });
+      for (const row of page.series) occurrences.push([row.code, row.ordinal]);
+      if (page.next_cursor) page = await search({ ...input, cursor: page.next_cursor });
+    }
+    expect(occurrences).toEqual([
+      ['DUP', 3],
+      ['DUP', 4],
+      ['FULL', 1],
+      ['PREFIX', 2],
+      ['CATS', 2],
+      ['FIRST', 1],
+      ['CALL', 5],
+    ]);
+    expect(page.next_cursor).toBeNull();
+    const bare = await search({ query: 'call', db: 'FM08', active_only: false });
+    expect(bare.series.map((row) => row.code)).toEqual([
+      'CALL',
+      'DUP',
+      'DUP',
+      'OLD',
+      'PREFIX',
+      'FIRST',
+      'HALF',
+    ]);
+    expect(await search({ query: "FM08'CALL" })).toMatchObject({
+      total: 1,
+      series: [{ code: 'CALL' }],
+    });
+  },
+);
+
+it('suggests coverage sources only for a ready, empty, unscoped selection', async () => {
+  const cold = await search({ query: 'GDP' });
+  expect(cold.status).toBe('catalog_loading');
+  expect(cold.hint).not.toContain('coverage_gaps');
+  await getCatalog().refresh(new AbortController().signal);
+  for (const query of ['CPI', 'GDP', '国内総生産', '消費者物価指数']) {
+    const empty = await search({ query });
+    expect(empty.total).toBe(0);
+    expect(empty.hint).toContain('boj_list_reference with topic coverage_gaps');
+    expect(empty.hint).toContain('active_only: false');
+  }
+  for (const input of [
+    { db: 'FM08', query: 'GDP' },
+    { query: "FM08'GDP" },
+    { query: 'exchange' },
+  ]) {
+    expect((await search(input)).hint ?? '').not.toContain('coverage_gaps');
+  }
+  expect((await search({ query: 'GDP', active_only: false })).hint).not.toContain('active_only');
 });
 
 it('returns cold global loading, then exact totals with CO excluded under the same filters', async () => {
@@ -893,10 +999,29 @@ it('serves static reference pages on a cold catalog', async () => {
       { code: 'W5', name: 'Weekly (Friday)', format: 'YYYY-MM-DD' },
     ]),
   });
-  expect(await read({ topic: 'coverage_gaps' })).toMatchObject({
+  const coverage = { topic: 'coverage_gaps', limit: 2 } as const;
+  const first = await read(coverage);
+  expect(first).toMatchObject({
+    total: 4,
     entries: [
       { url: 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm' },
       { url: 'https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm' },
+    ],
+  });
+  expect(await read({ ...coverage, cursor: first.next_cursor ?? '' })).toMatchObject({
+    total: 4,
+    next_cursor: null,
+    entries: [
+      {
+        name: 'Consumer Price Index',
+        url: 'https://www.stat.go.jp/english/data/cpi/index.html',
+        description: expect.stringContaining('Statistics Bureau'),
+      },
+      {
+        name: 'GDP and national accounts',
+        url: 'https://www.esri.cao.go.jp/en/sna/menu.html',
+        description: expect.stringContaining('Cabinet Office'),
+      },
     ],
   });
   expect(await read({ topic: 'policy_rates' })).toMatchObject({

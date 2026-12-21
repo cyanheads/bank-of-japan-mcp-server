@@ -11,7 +11,9 @@ import {
   matchesFrequency,
   matchesLayer,
   refreshDay,
+  type SearchRanks,
   type SeriesMetadata,
+  searchRank,
   toCatalogRow,
 } from './boj-catalog-model.js';
 import { metadataRows } from './boj-client.js';
@@ -130,12 +132,21 @@ export function createFlatCatalog(directory: string): CatalogStorage {
         availableFrequencies: [...frequencies].sort(),
       };
     },
+    async rank(snapshot, filter, signal) {
+      const ranks: SearchRanks = { whole: [], prefix: [], substring: [] };
+      for await (const row of readRows(snapshot, signal)) {
+        if (matchesCatalogRow(row, filter)) ranks[searchRank(row, filter.tokens)].push(row.ordinal);
+      }
+      return ranks;
+    },
     async select(snapshot, filter, limit, offset, signal) {
       let total = 0;
       const rows: SeriesMetadata[] = [];
       const codes = filter.codes && new Set(filter.codes);
+      const ordinals = filter.ordinals && new Set(filter.ordinals);
       const seen = filter.uniqueCodes ? new Set<string>() : undefined;
       for await (const row of readRows(snapshot, signal)) {
+        if (ordinals && !ordinals.has(row.ordinal)) continue;
         if (codes && !codes.has(row.code)) continue;
         if (!matchesCatalogRow(row, filter)) continue;
         if (seen?.has(row.code)) continue;
@@ -143,6 +154,7 @@ export function createFlatCatalog(directory: string): CatalogStorage {
         if (total >= offset && rows.length < limit)
           rows.push({ ...row, publication: snapshot.publication });
         total++;
+        if (ordinals && total === ordinals.size) break;
       }
       return { rows, total };
     },
