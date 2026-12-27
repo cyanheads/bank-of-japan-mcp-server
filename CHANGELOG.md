@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-27 · ⚠️ Breaking
+
+Compare daily Japanese government bond yields with BOJ rates and monetary policy meetings. Series search now groups duplicate codes and ranks recent matches first.
+
 ## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-20
 
 BOJ search ranks whole words ahead of substrings, and scoped requests wait up to 20 seconds for a cold catalog.
