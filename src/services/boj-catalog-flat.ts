@@ -10,12 +10,12 @@ import {
   matchesCatalogRow,
   matchesFrequency,
   matchesLayer,
+  pageLayers,
   refreshDay,
-  type SearchRanks,
   type SeriesMetadata,
-  searchRank,
   toCatalogRow,
 } from './boj-catalog-model.js';
+import { emptyRanks, foldedText, searchRank } from './boj-catalog-search.js';
 import { metadataRows } from './boj-client.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 
@@ -132,10 +132,19 @@ export function createFlatCatalog(directory: string): CatalogStorage {
         availableFrequencies: [...frequencies].sort(),
       };
     },
+    async addLayers(snapshot, rows, signal) {
+      const add = pageLayers(rows);
+      for await (const row of readRows(snapshot, signal)) add(row.code, row.layer);
+    },
     async rank(snapshot, filter, signal) {
-      const ranks: SearchRanks = { whole: [], prefix: [], substring: [] };
+      const ranks = emptyRanks();
+      const seen = new Set<string>();
       for await (const row of readRows(snapshot, signal)) {
-        if (matchesCatalogRow(row, filter)) ranks[searchRank(row, filter.tokens)].push(row.ordinal);
+        if (seen.has(row.code)) continue;
+        const text = foldedText(row);
+        if (!matchesCatalogRow(row, filter, text)) continue;
+        seen.add(row.code);
+        ranks[searchRank(row, snapshot.publication, text, filter.terms)].push(row.ordinal);
       }
       return ranks;
     },

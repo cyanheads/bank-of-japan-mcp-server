@@ -82,6 +82,26 @@ describe('BOJ transport', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('refreshes a cached URL when the catalog frequency changes or fresh is requested', async () => {
+    const daily = { ...request, codes: ['SECOND'] };
+    const fetchMock = vi.fn((url: URL) =>
+      dataResponse(url, [dataRow('SECOND', 'MONTHLY', [202611], [2])]),
+    );
+    fetchMock.mockImplementationOnce((url) =>
+      dataResponse(url, [dataRow('SECOND', 'DAILY', [20261130], [1])]),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await dataCodePage(daily, signal());
+    const monthly = { ...daily, frequency: 'M' } as const;
+    for (const fresh of [false, true]) {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(dataCodePage({ ...monthly, fresh }, signal())).resolves.toMatchObject({
+        series: [{ frequency: 'M', observations: [{ period: '2026-11', value: 2 }] }],
+      });
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it('paces simultaneous metadata, observations and retry starts and honors Retry-After', async () => {
     const start = performance.now();
     const started: [string, number][] = [];

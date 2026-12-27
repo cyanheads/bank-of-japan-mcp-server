@@ -27,6 +27,7 @@ const options = { context };
 const actual = 'TK99F1000601GCQ01000';
 const forecast = 'TK99F1000601GCQ11000';
 const empty = 'TK99F2000601GCQ01000';
+const discontinued = 'TK99F0000616FCQ10010';
 const monthly = { codes: ["FM08'USD"] };
 const tankan = { industries: ['manufacturers'], horizons: ['actual'] };
 const quarterly = {
@@ -35,13 +36,27 @@ const quarterly = {
   END_OF_THE_TIME_SERIES: 202604,
 };
 const fixtures = new Map([
+  [
+    'FM01',
+    [
+      metadataRow('DAY', {
+        FREQUENCY: 'DAILY',
+        START_OF_THE_TIME_SERIES: 20260331,
+        END_OF_THE_TIME_SERIES: 20260401,
+      }),
+    ],
+  ],
   ['FM08', [metadataRow('USD')]],
   [
     'CO',
-    [actual, forecast, empty].map((code) =>
+    [actual, forecast, empty, discontinued].map((code) =>
       metadataRow(
         code,
-        code === empty ? { ...quarterly, END_OF_THE_TIME_SERIES: 202601 } : quarterly,
+        code === empty
+          ? { ...quarterly, END_OF_THE_TIME_SERIES: 202601 }
+          : code === discontinued
+            ? { ...quarterly, NAME_OF_TIME_SERIES: '(Discontinued) Debt' }
+            : quarterly,
       ),
     ),
   ],
@@ -68,6 +83,8 @@ beforeEach(async () => {
   clock += 3_600_000;
   vi.spyOn(performance, 'now').mockImplementation(() => clock);
   const rows = [
+    dataRow('DAY', 'DAILY', [20260331, 20260401], [1, 2]),
+    dataRow(discontinued, 'QUARTERLY', [202601], [5]),
     dataRow('USD', 'MONTHLY', [202601, 202602, 202603], [150, null, 156]),
     dataRow(actual, 'QUARTERLY', [202601, 202602], [5, 7]),
     dataRow(forecast, 'QUARTERLY', [202601, 202602], [8, 9]),
@@ -223,6 +240,77 @@ it('stages a small series and Tankan window on one canvas with joinable values',
   );
 });
 
+it('joins daily dates to complete quarters with the published survey dimensions', async () => {
+  const daily = await observe({ codes: ["FM01'DAY"], limit: 1 });
+  if (!daily.staged) throw new Error('Expected automatic daily staging');
+  const { canvas_id, table_name } = daily.staged;
+  const survey = resultPayload(
+    await runToolContract(
+      bojGetTankan,
+      { industries: ['1000'], start_date: '2026-03-31', end_date: '2026-04-01', canvas_id },
+      options,
+    ),
+    bojGetTankan.output.parse,
+  );
+  const description = resultPayload(
+    await runToolContract(bojDataframeDescribe, { canvas_id }, options),
+    bojDataframeDescribe.output.parse,
+  );
+  const dates = ['period_start', 'period_end'].map((name) => ({ name, type: 'DATE' }));
+  const labels = [
+    'item',
+    'series_type',
+    'aggregation',
+    'industry',
+    'size',
+    'horizon',
+    'detail_item',
+  ].map((name) => ({ name, type: 'VARCHAR' }));
+  for (const table of description.tables) {
+    expect(table.columns.slice(7)).toMatchObject(
+      table.table_name === table_name ? dates : [...dates, ...labels],
+    );
+  }
+  const sql = `SELECT q.size, q.horizon, sum(q.value) AS total FROM ${table_name} d JOIN ${survey.staged?.table_name} q ON d.period_start BETWEEN q.period_start AND q.period_end GROUP BY q.size, q.horizon ORDER BY q.horizon`;
+  const result = resultPayload(
+    await runToolContract(bojDataframeQuery, { canvas_id, sql }, options),
+    bojDataframeQuery.output.parse,
+  );
+  expect(result.rows).toEqual([
+    { size: 'Large Enterprises', horizon: 'Actual result', total: 12 },
+    { size: 'Large Enterprises', horizon: 'Forecast', total: 17 },
+  ]);
+});
+
+it('stages absent dimension labels as SQL nulls', async () => {
+  const survey = resultPayload(
+    await runToolContract(
+      bojGetTankan,
+      {
+        industries: ['0000'],
+        item: '616',
+        series_type: 'F',
+        sizes: ['0'],
+        horizons: ['1'],
+        detail_item: '010',
+        include_discontinued: true,
+        stage: true,
+      },
+      options,
+    ),
+    bojGetTankan.output.parse,
+  );
+  if (!survey.staged) throw new Error('Expected explicit staging');
+  const { canvas_id, table_name } = survey.staged;
+  const sql = `SELECT code, detail_item, horizon FROM ${table_name}`;
+  const result = resultPayload(
+    await runToolContract(bojDataframeQuery, { canvas_id, sql }, options),
+    bojDataframeQuery.output.parse,
+  );
+  expect(result.rows).toEqual([{ code: discontinued, detail_item: null, horizon: null }]);
+  expect(survey.forecast_note).toContain('same quarter');
+});
+
 it('binds explicit staging to each roster continuation and stages zero-row series', async () => {
   const input = { stage: true, series_limit: 1, start_date: '2026-Q2' };
   const getPage = async (args: TankanCall) => {
@@ -232,6 +320,7 @@ it('binds explicit staging to each roster continuation and stages zero-row serie
   };
   const first = await getPage(input);
   expect(first).toMatchObject({
+    unavailable: [{ industry: '2000', horizon: '1' }],
     series: [{ code: actual }],
     next_selection_cursor: expect.any(String),
     staged: { row_count: 1, series_count: 1 },
@@ -246,12 +335,14 @@ it('binds explicit staging to each roster continuation and stages zero-row serie
   );
   const second = await getPage(next);
   expect(second).toMatchObject({
+    unavailable_count: 1,
     series: [{ code: forecast }],
     next_selection_cursor: expect.any(String),
     staged: { canvas_id, row_count: 1, series_count: 1 },
   });
   const last = await getPage({ ...next, cursor: second.next_selection_cursor });
   expect(last).toMatchObject({
+    unavailable_count: 1,
     series: [{ code: empty, observations: [] }],
     next_selection_cursor: null,
     staged: { canvas_id, row_count: 0, series_count: 1 },
@@ -264,6 +355,9 @@ it('binds explicit staging to each roster continuation and stages zero-row serie
     ),
     bojDataframeDescribe.output.parse,
   );
+  expect(description.tables[0]?.columns.slice(-1)).toMatchObject([
+    { name: 'detail_item', type: 'VARCHAR' },
+  ]);
   expect(description.tables[0]?.series).toMatchObject([
     {
       code: empty,
@@ -327,7 +421,7 @@ it('waits for all source requests and reuses the staged table on collection repl
     if (!url.pathname.endsWith('/getMetadata')) clock += 8_000;
     return source(url, init);
   });
-  const input = { codes: ["FM08'USD", `CO'${actual}`], stage: true, limit: 1001, series_limit: 2 };
+  const input = { codes: ["FM08'USD", `CO'${actual}`], stage: true, limit: 1001 };
   const pending = await observe(input);
   expect(pending).toMatchObject({
     status: 'collecting',

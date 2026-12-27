@@ -4,18 +4,16 @@ import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors
 import { normalizeQualifiedCode } from '@/services/boj-catalog.js';
 import { generationChanged, type SeriesMetadata } from '@/services/boj-catalog-model.js';
 import { BOJ_DATABASES } from '@/services/boj-databases.js';
-import { runBojObservations } from '@/services/boj-observations.js';
+import { runBojObservations, SERIES_LIMITS } from '@/services/boj-observations.js';
 import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
+import { omitEmptyList } from '../boj-empty-selection.js';
 import { observationFields, seriesObservationOutput } from '../boj-observation-schemas.js';
 import { FREQUENCY_CODES, frequencyAlias } from '../boj-schemas.js';
 
 const codesSchema = z
   .array(z.string().trim().min(1).describe("Bare series code or qualified DB'CODE identifier."))
-  .min(1)
-  .describe(
-    'Series codes in retrieval order. Qualified codes use their named database. Bare Tankan codes use CO, and other bare codes use the non-CO catalogs. Up to 250 unique identifiers are resolved. The rest are returned for a new call.',
-  );
+  .min(1);
 const pathPosition = z
   .union([z.number().int().positive().describe('One-based layer position.'), z.literal('*')])
   .describe('Positive layer number or wildcard.');
@@ -31,22 +29,30 @@ const layerSchema = z
   .describe(
     'One to five layer positions as an array or comma-separated path. Start with a positive number. Omit trailing positions to include descendants.',
   );
-const branchSchema = z
-  .strictObject({
-    db: z
-      .preprocess(
-        (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
-        z.enum(BOJ_DATABASES.map(({ code }) => code)),
-      )
-      .describe('Database code from boj_list_reference.'),
-    layer: layerSchema,
-    frequency: z
-      .preprocess(frequencyAlias, z.enum(FREQUENCY_CODES))
-      .describe(
-        'Native frequency code or BOJ label such as MONTHLY. W or WEEKLY selects every weekly variant.',
-      ),
-  })
-  .describe('Database, layer path and frequency from boj_list_reference.');
+const branchSchema = z.strictObject({
+  db: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? value.trim().toUpperCase() : value),
+      z.enum(BOJ_DATABASES.map(({ code }) => code)),
+    )
+    .describe('Database code from boj_list_reference.'),
+  layer: layerSchema,
+  frequency: z
+    .preprocess(frequencyAlias, z.enum(FREQUENCY_CODES))
+    .describe(
+      'Native frequency code or BOJ label such as MONTHLY. W or WEEKLY selects every weekly variant.',
+    ),
+});
+
+function omitBlankBranch(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const blank = Object.entries(value).every(
+    ([key, field]) =>
+      Object.hasOwn(branchSchema.shape, key) &&
+      (typeof field === 'string' ? !field.trim() : omitEmptyList(field) === undefined),
+  );
+  return blank ? undefined : value;
+}
 
 function sharedLayer(rows: SeriesMetadata[]) {
   const prefix: number[] = [];
@@ -63,10 +69,16 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
   annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true },
   input: z
     .strictObject({
-      codes: codesSchema
-        .optional()
-        .describe('Ordered series codes. Supply either codes or branch.'),
-      branch: branchSchema.optional().describe('Database branch. Supply either branch or codes.'),
+      codes: z
+        .preprocess(omitEmptyList, codesSchema.optional())
+        .describe(
+          "Supply exactly one of codes or branch. Pass qualified_code values from boj_search_series in retrieval order. DB'CODE uses its named database. Bare Tankan codes use CO and other bare codes require all 49 non-CO catalogs. Resolve the first 250 distinct normalized identifiers and return the rest in unprocessed_codes. Set series_limit for roster page size.",
+        ),
+      branch: z
+        .preprocess(omitBlankBranch, branchSchema.optional())
+        .describe(
+          'Supply exactly one of branch or codes. Use boj_list_reference with topic layers for the chosen db, pass a returned path as layer and choose a frequency from topic frequencies.',
+        ),
       ...observationFields('boj_get_series_observations'),
     })
     .refine(
@@ -115,7 +127,8 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas has expired or does not exist.',
-      recovery: 'Verify the canvas ID or repeat the original call to stage a fresh window.',
+      recovery:
+        'Check canvas_id or repeat the original call without canvas_id and with stage: true.',
     },
     {
       reason: 'invalid_code',
@@ -160,7 +173,12 @@ export const bojGetSeriesObservations = tool('boj_get_series_observations', {
       return runBojObservations(
         'boj_get_series_observations',
         { codes: normalized },
-        input,
+        {
+          ...input,
+          series_limit:
+            input.series_limit ??
+            Math.min(normalized.length, SERIES_LIMITS.boj_get_series_observations.codeDefaultCap),
+        },
         async (offset, limit, signal) => {
           const result = await getCatalog().resolveCodes(normalized.slice(0, 250), signal);
           if (result.status !== 'ready') return result;

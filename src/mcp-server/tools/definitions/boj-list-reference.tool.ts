@@ -5,16 +5,19 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { generationChanged, qualifiedCode } from '@/services/boj-catalog-model.js';
-import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
+import { BOJ_ATTRIBUTION, MOF_ATTRIBUTION } from '@/services/boj-databases.js';
+import { policyMeetings } from '@/services/boj-meetings.js';
 import {
   checkGeneration,
   fingerprint,
   nextPosition,
   readPosition,
 } from '@/services/boj-pagination.js';
-import { POLICY_GUIDELINE, POLICY_SERIES } from '@/services/boj-policy-rates.js';
+import { POLICY_CREDIT, POLICY_PAGES } from '@/services/boj-policy-pages.js';
+import { POLICY_SERIES } from '@/services/boj-policy-rates.js';
 import { getCatalog } from '@/services/boj-runtime.js';
 import { TANKAN_REFERENCE } from '@/services/boj-tankan-codebook.js';
+import { omitEmptyList } from '../boj-empty-selection.js';
 import {
   attributionSchema,
   catalogHint,
@@ -35,6 +38,7 @@ const topics = [
   'frequencies',
   'tankan_codes',
   'policy_rates',
+  'policy_meetings',
   'coverage_gaps',
   'attribution',
 ] as const;
@@ -77,12 +81,14 @@ const coverage = [
   {
     name: 'Japanese Government Bond yields',
     url: 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm',
-    description: 'The Ministry of Finance publishes JGB yields.',
+    description:
+      'Use boj_get_jgb_yields for daily Japanese government bond yields from the Ministry of Finance.',
   },
   {
     name: 'Monetary Policy Meetings',
-    url: 'https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm',
-    description: POLICY_GUIDELINE,
+    url: POLICY_PAGES.schedule,
+    description:
+      'Use policy_meetings for scheduled and past meetings, statements and document releases. Use boj_get_policy_rates for the current BOJ guideline.',
   },
   {
     name: 'Consumer Price Index',
@@ -97,6 +103,16 @@ const coverage = [
       'The Cabinet Office’s Economic and Social Research Institute publishes Japan’s gross domestic product (GDP) and national accounts.',
   },
 ];
+const links = z
+  .array(
+    z
+      .object({
+        format: z.enum(['PDF', 'HTML']).describe('Published document format.'),
+        url: z.string().describe('Official BOJ document URL.'),
+      })
+      .describe('Link as published in the meeting table.'),
+  )
+  .describe('All published versions. Empty until a link is available.');
 const item = z
   .object({
     code: z.string().optional().describe('Database, series, frequency or dimension code.'),
@@ -111,6 +127,33 @@ const item = z
     format: z.string().optional().describe('Native period format.'),
     description: z.string().optional().describe('Coverage or source details.'),
     url: z.string().optional().describe('Official source URL.'),
+    start_date: z.string().optional().describe('First meeting date in Japan, YYYY-MM-DD.'),
+    end_date: z.string().optional().describe('Final meeting date in Japan, YYYY-MM-DD.'),
+    statement_links: links
+      .optional()
+      .describe('Statement links published on the meeting date cell. Empty when unlinked.'),
+    documents: z
+      .array(
+        z
+          .object({
+            kind: z
+              .enum(['outlook_report', 'summary_of_opinions', 'minutes', 'monthly_report'])
+              .describe('Release column in this year’s table.'),
+            status: z
+              .enum(['published', 'scheduled', 'to_be_announced', 'interim_assessment', 'dash'])
+              .describe(
+                'Linked release, date without links, pending announcement, interim assessment or a printed dash.',
+              ),
+            release_date: z
+              .string()
+              .nullable()
+              .describe('Published or scheduled date, YYYY-MM-DD. Null where no date is given.'),
+            links,
+          })
+          .describe('Meeting document or release notice.'),
+      )
+      .optional()
+      .describe('One entry per release column in the source table.'),
     category: z.string().optional().describe('BOJ statistical category.'),
     count: z.number().nullable().optional().describe('Series in a catalog, or null until loaded.'),
     frequencies: z
@@ -126,30 +169,36 @@ const item = z
 
 export const bojListReference = tool('boj_list_reference', {
   description:
-    'Browse BOJ databases and layer paths, Tankan dimension codes, period formats, policy-rate identifiers, coverage gaps or source attribution.',
+    'Browse BOJ databases and layer paths, Tankan dimension codes, period formats, policy-rate identifiers, meetings and document releases, coverage gaps or source attribution.',
   annotations: readAnnotations,
   input: z.object({
     topic: z
       .enum(topics)
       .describe(
-        'Choose databases for database codes, layers for branch paths, frequencies for native period formats, tankan_codes for survey dimensions, policy_rates for rate series, coverage_gaps for related sources, or attribution for BOJ source credit.',
+        'Choose databases for database codes, layers for branch paths, frequencies for native period formats, tankan_codes for survey dimensions, policy_rates for rate series, policy_meetings for meetings and releases newest first, coverage_gaps for related sources, or attribution for source credits.',
       ),
     db: optionalText('Database code, required for layers.'),
     layer: z
-      .union([
+      .preprocess(
+        omitEmptyList,
         z
-          .array(z.number().int().positive().describe('One-based position.'))
-          .min(1)
-          .max(5)
-          .describe('Parent positions in order from the root.'),
-        z
-          .string()
-          .trim()
-          .regex(/^[1-9]\d*(?:\s*,\s*[1-9]\d*){0,4}$/)
-          .refine((value) => value.split(',').every((part) => Number.isSafeInteger(Number(part))))
-          .describe('Comma-separated parent path, such as 1,2.'),
-      ])
-      .optional()
+          .union([
+            z
+              .array(z.number().int().positive().describe('One-based position.'))
+              .min(1)
+              .max(5)
+              .describe('Parent positions in order from the root.'),
+            z
+              .string()
+              .trim()
+              .regex(/^[1-9]\d*(?:\s*,\s*[1-9]\d*){0,4}$/)
+              .refine((value) =>
+                value.split(',').every((part) => Number.isSafeInteger(Number(part))),
+              )
+              .describe('Comma-separated parent path, such as 1,2.'),
+          ])
+          .optional(),
+      )
       .describe('Parent path for layers. Return only its immediate child headers.'),
     dimension: z
       .enum(dimensions)
@@ -194,6 +243,14 @@ export const bojListReference = tool('boj_list_reference', {
   enrichment: pageNotice,
   errors: [
     {
+      reason: 'policy_meetings_unavailable',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The Bank of Japan meeting schedule or archive could not be read.',
+      recovery: 'Retry when both the BOJ meeting schedule and archive are available.',
+      retryable: true,
+    },
+    {
       reason: 'invalid_database',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -211,7 +268,7 @@ export const bojListReference = tool('boj_list_reference', {
       reason: 'cursor_expired',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The catalog revision changed since the previous reference page.',
+      when: 'The catalog or meeting calendar changed since the previous reference page.',
       recovery: 'Repeat the original call without a cursor.',
     },
     {
@@ -327,8 +384,15 @@ export const bojListReference = tool('boj_list_reference', {
         entries = POLICY_SERIES.map((e) => ({
           ...e,
           qualified_code: qualifiedCode(e.db, e.code),
-          description: POLICY_GUIDELINE,
+          description:
+            'Use boj_get_policy_rates for realized rates, basic-rate changes and the current BOJ guideline. See policy_meetings for statements and releases.',
+          url: POLICY_PAGES.home,
         }));
+        break;
+      case 'policy_meetings':
+        entries = await policyMeetings(ctx.signal);
+        generation = fingerprint(entries);
+        base.attribution = `${BOJ_ATTRIBUTION} ${POLICY_CREDIT}`;
         break;
       case 'coverage_gaps':
         entries = coverage;
@@ -340,12 +404,32 @@ export const bojListReference = tool('boj_list_reference', {
             description: BOJ_ATTRIBUTION,
             url: 'https://www.stat-search.boj.or.jp/info/api_notice_en.pdf',
           },
+          {
+            name: 'Bank of Japan monetary policy pages',
+            description: `${POLICY_CREDIT} See ${POLICY_PAGES.home} for the guideline, next meeting and deposit facility, ${POLICY_PAGES.schedule} for the schedule and ${POLICY_PAGES.archive} for past meetings.`,
+            url: 'https://www.boj.or.jp/en/copyright.htm',
+          },
+          {
+            name: 'Ministry of Finance, Japan, JGB yields',
+            description: MOF_ATTRIBUTION,
+            url: 'https://www.mof.go.jp/english/notice.htm',
+          },
         ];
         break;
       default:
         throw ctx.fail('database_required', 'Supply db for the layers topic.');
     }
-    checkGeneration(pos.generation, generation, generationChanged);
+    checkGeneration(
+      pos.generation,
+      generation,
+      input.topic === 'policy_meetings'
+        ? () =>
+            ctx.fail(
+              'cursor_expired',
+              'The meeting calendar changed. Repeat the original call without a cursor.',
+            )
+        : generationChanged,
+    );
     const rows = entries.slice(pos.offset, pos.offset + limit),
       next = nextPosition(key, generation, pos.offset + rows.length, entries.length);
     return {

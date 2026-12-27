@@ -6,59 +6,73 @@ import { dateBoundPattern } from '@/services/boj-period.js';
 import {
   attributionSchema,
   optionalText,
+  qualifiedCodeSchema,
   qualifiedSeriesSchema,
   staleSchema,
 } from './boj-schemas.js';
 
-/** Common date, count, continuation and staging options, stating the tool's own series_limit. */
+/** Shared by BOJ roster pages and Ministry of Finance maturity windows. */
+export const observationWindowFields = {
+  start_date: optionalText(
+    'Inclusive start in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Q and H are case-insensitive. Blank or omitted starts at the first published period.',
+  ).meta({ pattern: dateBoundPattern }),
+  end_date: optionalText(
+    'Inclusive end in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Q and H are case-insensitive. Blank or omitted ends at the latest published period.',
+  ).meta({ pattern: dateBoundPattern }),
+  include_nulls: z
+    .boolean()
+    .optional()
+    .describe(
+      'Include dated null values in the inline results. Defaults to false. Counts and staged windows retain dated nulls.',
+    ),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      'Observations per series per inline slice, newest slice first. Defaults to 25 with a cap of 1,000.',
+    ),
+  stage: z
+    .boolean()
+    .optional()
+    .describe(
+      'Stage the complete roster page on a SQL canvas even when it fits inline. Defaults to false. The inline preview still follows limit and include_nulls.',
+    ),
+  canvas_id: z
+    .preprocess(
+      (value) => (typeof value === 'string' ? value.trim() || undefined : value),
+      CanvasIdSchema.optional(),
+    )
+    .describe(
+      'Canvas ID from a prior call. Stages this roster page as a new table on that canvas, even when it fits inline.',
+    ),
+};
+
+/** Add roster paging and continuation options for the selected BOJ tool. */
 export function observationFields(toolName: keyof typeof SERIES_LIMITS) {
   const series = SERIES_LIMITS[toolName];
+  const { start_date, end_date, include_nulls, limit, stage, canvas_id } = observationWindowFields;
   return {
-    start_date: optionalText(
-      'Inclusive start in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Q and H are case-insensitive. Blank or omitted starts at the first published period.',
-    ).meta({ pattern: dateBoundPattern }),
-    end_date: optionalText(
-      'Inclusive end in YYYY-MM-DD, YYYY-MM, YYYY-Qn, YYYY-Hn, or YYYY format. Q and H are case-insensitive. Blank or omitted ends at the latest published period.',
-    ).meta({ pattern: dateBoundPattern }),
-    include_nulls: z
-      .boolean()
-      .optional()
-      .describe(
-        'Include dated null values in the inline results. Defaults to false. Counts and staged windows retain dated nulls.',
-      ),
+    start_date,
+    end_date,
+    include_nulls,
     series_limit: z
       .number()
       .int()
       .positive()
       .optional()
       .describe(
-        `Series per roster page. Defaults to ${series.default} with a cap of ${series.cap}.`,
+        'codeDefaultCap' in series
+          ? `Series per roster page, capped at ${series.cap}. Defaults to ${series.default} for a branch or the number of distinct normalized codes up to ${series.codeDefaultCap}.`
+          : `Series per roster page. Defaults to ${series.default} with a cap of ${series.cap}.`,
       ),
-    limit: z
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .describe(
-        'Observations per series per inline slice, newest slice first. Defaults to 25 with a cap of 1,000.',
-      ),
+    limit,
     cursor: optionalText(
       'Collection, inline, or roster cursor from this tool. Keep the same selection, dates, null policy, applied limits, and stage setting.',
     ),
-    stage: z
-      .boolean()
-      .optional()
-      .describe(
-        'Stage the complete roster page on a SQL canvas even when it fits inline. Defaults to false. The inline preview still follows limit and include_nulls.',
-      ),
-    canvas_id: z
-      .preprocess(
-        (value) => (typeof value === 'string' ? value.trim() || undefined : value),
-        CanvasIdSchema.optional(),
-      )
-      .describe(
-        'Canvas ID from a prior call. Stages this roster page as a new table on that canvas, even when it fits inline.',
-      ),
+    stage,
+    canvas_id,
   };
 }
 
@@ -68,6 +82,14 @@ const strings = (description: string) =>
 
 /** A native-series slice with its original catalog metadata and exact window counts. */
 export const observationSeries = qualifiedSeriesSchema
+  .omit({
+    publication: true,
+    notes: true,
+    notesJa: true,
+    start: true,
+    end: true,
+    other_layers: true,
+  })
   .extend({
     observations: z
       .array(
@@ -117,6 +139,31 @@ export const observationOutput = z.object({
     .optional()
     .describe('Series in roster order with observations.'),
   series_total: count('Resolved series across the selection.').optional(),
+  databases: z
+    .array(
+      qualifiedSeriesSchema
+        .pick({ db: true, publication: true })
+        .describe('Catalog publication for one database.'),
+    )
+    .optional()
+    .describe('Databases represented in this ready slice, in first appearance order.'),
+  notes: z
+    .array(
+      qualifiedSeriesSchema
+        .pick({ notes: true, notesJa: true })
+        .extend({
+          codes: z
+            .array(qualifiedCodeSchema)
+            .describe('Qualified codes sharing these notes in response order.'),
+        })
+        .describe('An exact bilingual pair of catalog notes.'),
+    )
+    .optional()
+    .describe('Nonempty source notes for this ready slice.'),
+  forecast_note: z
+    .string()
+    .optional()
+    .describe('How to compare quarterly Tankan forecasts in this slice with actuals.'),
   window_count: count('Full roster-page observation count, including dated nulls.').optional(),
   null_count: count('Dated nulls in the full roster-page window.').optional(),
   returned_count: count('Observation count across the returned slices.').optional(),

@@ -7,6 +7,10 @@
 export const BOJ_ATTRIBUTION =
   'This service uses the API provided by the "Bank of Japan Time-Series Data Search." The Bank of Japan does not guarantee the content of the service.';
 
+/** Credit and source for the processed yield tables, also used on mixed canvases. */
+export const MOF_ATTRIBUTION =
+  'Processed from Ministry of Finance, Japan, Japanese Government Bond Interest Rate CSV files (https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm).';
+
 const categories: ReadonlyArray<readonly [string, Readonly<Record<string, string>>]> = [
   [
     'Interest Rates on Deposits and Loans',

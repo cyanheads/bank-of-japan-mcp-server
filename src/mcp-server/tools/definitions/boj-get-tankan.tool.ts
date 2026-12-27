@@ -3,86 +3,22 @@
  * @module mcp-server/tools/definitions/boj-get-tankan
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { TankanUnavailable } from '@/services/boj-catalog.js';
 import { qualifiedCode } from '@/services/boj-catalog-model.js';
-import { runBojObservations } from '@/services/boj-observations.js';
+import { FORECAST_NOTE, runBojObservations } from '@/services/boj-observations.js';
 import { observationCapacityRecovery } from '@/services/boj-observations-spool.js';
 import { getCatalog } from '@/services/boj-runtime.js';
-import {
-  decodeTankan,
-  TANKAN_REFERENCE,
-  type TankanDimension,
-} from '@/services/boj-tankan-codebook.js';
+import { decodeTankan } from '@/services/boj-tankan-codebook.js';
+import { selector } from '@/services/boj-tankan-selector.js';
+import { omitEmptyList } from '../boj-empty-selection.js';
 import {
   observationFields,
   observationOutput,
   observationSeries,
 } from '../boj-observation-schemas.js';
-import { optionalText } from '../boj-schemas.js';
+import { optionalText, pageNotice } from '../boj-schemas.js';
 
-const CANDIDATE_LIMIT = 5;
-const aliases: Partial<Record<TankanDimension, Record<string, string>>> = {
-  size: { large: '1', medium: '2', small: '3', all: '0' },
-  series_type: {
-    di: 'G',
-    level: 'A',
-    'yen level': 'A',
-    'reporting companies': 'B',
-    'year-on-year change': 'C',
-    'revision rate': '2',
-    'answer shares': 'F',
-  },
-  aggregation: { simple: 'F', 'simple aggregate': 'F', 'population estimate': 'G' },
-  frequency: {
-    q: 'CQ',
-    quarterly: 'CQ',
-    'fiscal half': 'FH',
-    'fiscal year': 'FY',
-    'semiannual(sep)': 'FH',
-    'annual(mar)': 'FY',
-  },
-  horizon: { actual: '0', march: '5', june: '4', september: '3', december: '2' },
-  industry: { manufacturers: '1000', nonmanufacturers: '2000', nonmanufacturing: '2000' },
-};
-function selector(dimension: TankanDimension, input: string) {
-  const key = input.trim().toLowerCase();
-  const shortcuts = aliases[dimension];
-  const shortcut = shortcuts && Object.hasOwn(shortcuts, key) ? shortcuts[key] : undefined;
-  if (shortcut !== undefined) return shortcut;
-  const entries = TANKAN_REFERENCE.filter((entry) => entry.dimension === dimension);
-  const exact = entries.filter(
-    ({ code, label }) => code.toLowerCase() === key || label.toLowerCase() === key,
-  );
-  // The same label can denote one code across several groups, or distinct codes.
-  const first = exact[0];
-  if (first && exact.every((entry) => entry.code === first.code)) return first.code;
-  const matches = key ? entries.filter(({ label }) => label.toLowerCase().includes(key)) : [];
-  const candidates = matches.slice(0, CANDIDATE_LIMIT).map(({ code, label, group }) => ({
-    code,
-    label,
-    ...(group && { group }),
-  }));
-  const suggestions = candidates.map(
-    ({ code, label, group }) => `${code} ${label}${group ? ` (${group})` : ''}`,
-  );
-  const summary = candidates.length
-    ? ` Matching labels (${candidates.length} of ${matches.length}): ${suggestions.join('; ')}.`
-    : '';
-  throw validationError(
-    `Tankan ${dimension} ${JSON.stringify(input)} does not identify a single code.${summary}`,
-    {
-      reason: 'invalid_tankan_dimension',
-      dimension,
-      value: input,
-      candidates,
-      total_candidates: matches.length,
-      recovery: {
-        hint: `Use boj_list_reference with topic tankan_codes and dimension ${dimension} to find a published code.`,
-      },
-    },
-  );
-}
 const component = z
   .object({
     code: z.string().describe('BOJ positional component.'),
@@ -152,21 +88,24 @@ export const bojGetTankan = tool('boj_get_tankan', {
       'Survey item code or published label. Defaults to business conditions (601).',
     ),
     industries: z
-      .array(z.string().describe('Industry code or label.'))
-      .min(1)
-      .default(['1000', '2000'])
+      .preprocess(
+        omitEmptyList,
+        z.array(z.string().describe('Industry code or label.')).min(1).default(['1000', '2000']),
+      )
       .describe('Industries to include; defaults to manufacturing and nonmanufacturing.'),
     sizes: z
-      .array(z.string().describe('Size code or label.'))
-      .min(1)
-      .default(['1'])
+      .preprocess(
+        omitEmptyList,
+        z.array(z.string().describe('Size code or label.')).min(1).default(['1']),
+      )
       .describe('Enterprise sizes: all, large, medium, small, or their BOJ codes.'),
     horizons: z
-      .array(z.string().describe('Actual/forecast code or label.'))
-      .min(1)
-      .default(['0', '1'])
+      .preprocess(
+        omitEmptyList,
+        z.array(z.string().describe('Actual/forecast code or label.')).min(1).default(['0', '1']),
+      )
       .describe(
-        'Actual or forecast variants. Defaults to actual (0) and forecast (1). Select a forecast month code for annual projections from boj_list_reference with topic tankan_codes.',
+        `Defaults to actual (0) and forecast (1). ${FORECAST_NOTE} For annual projections, choose a forecast month code from boj_list_reference with topic tankan_codes.`,
       ),
     series_type: optionalText(
       'Series type, e.g. DI, level, or a published code. Defaults to G (DI).',
@@ -218,7 +157,17 @@ export const bojGetTankan = tool('boj_get_tankan', {
           .describe('Unavailable Tankan combination.'),
       )
       .optional()
-      .describe('Requested Tankan combinations absent at the selected frequency.'),
+      .describe(
+        'Requested Tankan combinations absent at the selected frequency, on the first roster page.',
+      ),
+    unavailable_count: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Number of unavailable combinations on subsequent roster pages. See the first roster page for details.',
+      ),
     series: z
       .array(
         observationSeries
@@ -228,6 +177,7 @@ export const bojGetTankan = tool('boj_get_tankan', {
       .optional()
       .describe('Selected survey series with dimension labels and their observations.'),
   }),
+  enrichment: pageNotice,
   errors: [
     {
       reason: 'cursor_expired',
@@ -269,7 +219,8 @@ export const bojGetTankan = tool('boj_get_tankan', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
       when: 'The canvas has expired or does not exist.',
-      recovery: 'Verify the canvas ID or repeat the original call to stage a fresh window.',
+      recovery:
+        'Check canvas_id or repeat the original call without canvas_id and with stage: true.',
     },
     {
       reason: 'invalid_tankan_dimension',
@@ -311,6 +262,10 @@ export const bojGetTankan = tool('boj_get_tankan', {
       },
       ctx,
     );
+    if (result.requested_series_limit > result.applied_series_limit)
+      ctx.enrich.notice(
+        `Requested ${result.requested_series_limit} series per page, applied ${result.applied_series_limit}.`,
+      );
     if (!('series' in result)) return result;
     const hint =
       result.series_total === 0 && !result.hint && result.unavailable

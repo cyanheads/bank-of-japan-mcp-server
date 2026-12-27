@@ -1,6 +1,27 @@
 /** Native BOJ period conversion, including fiscal and exact daily boundaries. */
 import { expect, it } from 'vitest';
-import { dateWindow, parseFrequency, parsePeriod, recordedPeriod } from '@/services/boj-period.js';
+import {
+  dateWindow,
+  parseFrequency,
+  parsePeriod,
+  periodDates,
+  recordedPeriod,
+} from '@/services/boj-period.js';
+
+it.each([
+  ['CY', '1849', '1849-01-01', '1849-12-31'],
+  ['FY', '2025', '2025-04-01', '2026-03-31'],
+  ['CH', '2025-H2', '2025-07-01', '2025-12-31'],
+  ['FH', '2025-H1', '2025-04-01', '2025-09-30'],
+  ['FH', '2025-H2', '2025-10-01', '2026-03-31'],
+  ['Q', '2025-Q2', '2025-04-01', '2025-06-30'],
+  ['M', '2024-02', '2024-02-01', '2024-02-29'],
+  ['M', '2025-02', '2025-02-01', '2025-02-28'],
+  ['W4', '2024-02-29', '2024-02-29', '2024-02-29'],
+  ['D', '2024-03-01', '2024-03-01', '2024-03-01'],
+])('expands %s %s to inclusive calendar dates', (frequency, period, period_start, period_end) => {
+  expect(periodDates(frequency, period)).toEqual({ period_start, period_end });
+});
 
 it.each([
   ['ANNUAL', 2025, 'CY', '2025'],

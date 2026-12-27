@@ -9,6 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bojListReference } from '@/mcp-server/tools/definitions/boj-list-reference.tool.js';
 import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
 import { createFlatCatalog } from '@/services/boj-catalog-flat.js';
+import { searchTerms } from '@/services/boj-catalog-search.js';
 import { createSqliteCatalog } from '@/services/boj-catalog-sqlite.js';
 import { fingerprint } from '@/services/boj-pagination.js';
 import { closeCatalog, getCatalog } from '@/services/boj-runtime.js';
@@ -118,6 +119,290 @@ it('searches ordinary possessives literally', async () => {
     series: [{ code: 'MENS', name: "Men's clothing" }],
   });
 });
+
+it('rejects an entirely ignored query before a cold load', async () => {
+  expectToolError(
+    await runToolContract(bojSearchSeries, { db: 'FM08', query: '… ， /' }),
+    'invalid_query',
+    'code',
+  );
+  expect(fetched).toEqual([]);
+});
+
+it('compares the last calendar day of each native period with the publication day in Japan', async () => {
+  const periods = [
+    ['DAILY', '20240229', '2025-02-28', '2025-03-01'],
+    ['WEEKLY(FRIDAY)', '20240105', '2025-01-05', '2025-01-06'],
+    ['MONTHLY', '202302', '2024-02-29', '2024-03-01'],
+    ['QUARTERLY', '202403', '2025-09-30', '2025-10-01'],
+    ['SEMIANNUAL', '202401', '2026-06-30', '2026-07-01'],
+    ['SEMIANNUAL(SEP)', '202401', '2026-09-30', '2026-10-01'],
+    ['SEMIANNUAL(SEP)', '202402', '2027-03-31', '2027-04-01'],
+    ['ANNUAL', '2024', '2026-12-31', '2027-01-01'],
+    ['ANNUAL(MAR)', '2024', '2027-03-31', '2027-04-01'],
+  ] as const;
+  publishedRows = periods.map(([frequency, end], index) =>
+    metadataRow(`R${index}`, { FREQUENCY: frequency, END_OF_THE_TIME_SERIES: end }),
+  );
+  const signal = new AbortController().signal;
+  for (const store of [await createSqliteCatalog(directory), createFlatCatalog(directory)]) {
+    try {
+      await store.replace('FM08', signal, true);
+      const snapshot = await store.generation('FM08');
+      if (!snapshot) throw new Error('Expected a catalog generation');
+      for (const [i, [, , equal, after]] of periods.entries()) {
+        for (const [day, expected] of [
+          [equal, 'whole'],
+          [after, 'oldWhole'],
+        ] as const) {
+          const ranks = await store.rank(
+            { ...snapshot, publication: `${day}T00:01:00+09:00` },
+            { terms: searchTerms('rate').terms },
+            signal,
+          );
+          expect(ranks[expected], `${day} for ${periods[i]}`).toContain(i + 1);
+        }
+      }
+    } finally {
+      await store.close();
+    }
+  }
+});
+
+it.each(['SQLite', 'portable'])(
+  'ranks phrase components across %s databases within each age group',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('SUB', { NAME_OF_TIME_SERIES: 'Long-term corporate' }),
+      metadataRow('OLD', {
+        NAME_OF_TIME_SERIES: 'Long-term rates',
+        END_OF_THE_TIME_SERIES: '202510',
+      }),
+      metadataRow('SPLIT', { NAME_OF_TIME_SERIES: 'Long call term rate' }),
+      metadataRow('NEXT', { NAME_OF_TIME_SERIES: 'Long term rates' }),
+    ];
+    md09Rows = [metadataRow('PREFIX', { NAME_OF_TIME_SERIES: 'Long-term', CATEGORY: 'Rates' })];
+    await getCatalog().refresh(new AbortController().signal);
+    const codes = async (query: string) => (await search({ query })).series.map((row) => row.code);
+    expect(await codes('long-term rate')).toEqual(['NEXT', 'PREFIX', 'SUB', 'OLD']);
+    expect(await codes('long/term rate')).toEqual(['NEXT', 'PREFIX', 'SUB', 'OLD']);
+    expect(await codes('long term rate')).toEqual(['SPLIT', 'NEXT', 'PREFIX', 'SUB', 'OLD']);
+  },
+);
+
+it.each(['SQLite', 'portable'])(
+  'demotes old periods and discontinued matches only for text on %s',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('OLD', { NAME_OF_TIME_SERIES: 'Rate', END_OF_THE_TIME_SERIES: '202510' }),
+      metadataRow('END', { NAME_OF_TIME_SERIES: '(Discontinued) Rate' }),
+      metadataRow('EQUAL', { NAME_OF_TIME_SERIES: 'Corporate', END_OF_THE_TIME_SERIES: '202511' }),
+      metadataRow('INVALID', {
+        NAME_OF_TIME_SERIES: 'Corporate',
+        END_OF_THE_TIME_SERIES: '200013',
+      }),
+      metadataRow('NONE', { NAME_OF_TIME_SERIES: 'Corporate', END_OF_THE_TIME_SERIES: '' }),
+    ];
+    const all = { db: 'FM08', active_only: false };
+    expect((await search({ ...all, query: 'rate' })).series.map((r) => r.code)).toEqual([
+      'EQUAL',
+      'INVALID',
+      'NONE',
+      'OLD',
+      'END',
+    ]);
+    expect((await search(all)).series.map((r) => r.code)).toEqual([
+      'OLD',
+      'END',
+      'EQUAL',
+      'INVALID',
+      'NONE',
+    ]);
+    expect((await search({ ...all, query: 'old' })).series[0]?.code).toBe('OLD');
+  },
+);
+
+it.each(['SQLite', 'portable'])(
+  'folds metadata and preserves punctuation in %s code lookups',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('A', { NAME_OF_TIME_SERIES: "Wholesalers' Inventory, D.I. year-on-year" }),
+      metadataRow('B', { NAME_OF_TIME_SERIES: 'Direct investment DIvision 66.7% + (a)+(b)' }),
+      metadataRow('MADR1Z@D', { NAME_OF_TIME_SERIES: 'Iron & Steel' }),
+      metadataRow('PRCG20_2200000000%', { NAME_OF_TIME_SERIES: 'DI' }),
+      metadataRow('C', { NAME_OF_TIME_SERIES: 'A B' }),
+    ];
+    for (const [query, codes] of [
+      ['Wholesalers’ Inventory', ['A']],
+      ['year–on–year', ['A']],
+      ['D.I.', ['A', 'PRCG20_2200000000%']],
+      ['(D.I.)', ['A', 'PRCG20_2200000000%']],
+      ['iron and steel', ['MADR1Z@D']],
+      ['... ＩＲＯＮ & Steel', ['MADR1Z@D']],
+      ['@', ['MADR1Z@D']],
+      ['_', ['PRCG20_2200000000%']],
+      ['%', ['PRCG20_2200000000%']],
+      ['MADR1Z@D', ['MADR1Z@D']],
+      ['PRCG20_2200000000%', ['PRCG20_2200000000%']],
+      ['(a)+(b)', ['B']],
+      ['D.I. 為替', ['A', 'PRCG20_2200000000%']],
+    ] as const) {
+      expect(
+        (await search({ db: 'FM08', query })).series.map((row) => row.code),
+        query,
+      ).toEqual(codes);
+    }
+  },
+);
+
+it.each(['SQLite', 'portable'])(
+  'expands only whole aliases and currency pairs on %s',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('USD'),
+      metadataRow('XUSD'),
+      metadataRow('EUROPE', { NAME_OF_TIME_SERIES: 'Europe' }),
+      metadataRow('FXERD01', { NAME_OF_TIME_SERIES: 'U.S. dollar / Yen spot rate' }),
+      metadataRow('FXERD31', { NAME_OF_TIME_SERIES: 'Euro / US dollar rate' }),
+      metadataRow('DER', { NAME_OF_TIME_SERIES: 'USD/JPY' }),
+      metadataRow('CG', { NAME_OF_TIME_SERIES: 'Corporate Goods Price Index' }),
+      metadataRow('SP', { NAME_OF_TIME_SERIES: 'Services Producer Price Index' }),
+      metadataRow('RE', { NAME_OF_TIME_SERIES: 'Real Effective Exchange Rate' }),
+      metadataRow('NE', { NAME_OF_TIME_SERIES: 'Nominal Effective Exchange Rate' }),
+      metadataRow('BP', { NAME_OF_TIME_SERIES: 'Balance of Payments' }),
+      metadataRow('II', { NAME_OF_TIME_SERIES: 'International Investment Position Yen' }),
+      metadataRow('FD', { NAME_OF_TIME_SERIES: 'Direct InvestmentNet balance' }),
+    ];
+    const db = 'FM08';
+    for (const [query, codes] of [
+      ['USD', ['USD', 'FXERD01', 'FXERD31', 'DER', 'XUSD']],
+      ['eur', ['FXERD31', 'EUROPE']],
+      ['ＵＳＤ／ＪＰＹ', ['FXERD01', 'DER']],
+      ['USD /JPY', ['FXERD01', 'DER']],
+      ['EUR/USD', ['FXERD31']],
+      ['USD JPY spot', ['FXERD01']],
+      ['CGPI', ['CG']],
+      ['SPPI', ['SP']],
+      ['REER', ['RE']],
+      ['NEER', ['NE']],
+      ['BOP', ['BP']],
+      ['IIP', ['II']],
+      ['FDI', ['FD']],
+    ] as const) {
+      const page = await search({ db, query, limit: 101 });
+      expect(
+        page.series.map((row) => row.code),
+        query,
+      ).toEqual(codes);
+      expect(page).toMatchObject({ notice: expect.stringContaining('applied 100') });
+      expect(page).toMatchObject({ notice: expect.stringContaining('Expanded') });
+    }
+    for (const query of ['PPI', 'CPI', 'CD', 'M2', 'XUSD', 'IIP/JPY', "FM08'USD"]) {
+      const page = await search({ db, query });
+      expect(page).not.toHaveProperty('notice');
+      expect(page.total).toBe(query.includes('USD') ? 1 : 0);
+    }
+  },
+);
+
+it.each(['SQLite', 'portable'])(
+  'keeps old %s text continuations literal, without alias expansion or punctuated phrase folding',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('A', { NAME_OF_TIME_SERIES: 'USD year-on-year' }),
+      metadataRow('B', { NAME_OF_TIME_SERIES: 'USD year–on–year' }),
+      metadataRow('C', { NAME_OF_TIME_SERIES: 'U.S. dollar year-on-year' }),
+      metadataRow('D', { NAME_OF_TIME_SERIES: 'USD year-on-year' }),
+    ];
+    const input = { db: 'FM08', query: 'USD year-on-year', limit: 1 };
+    const first = await search(input);
+    expect(first.total).toBe(4);
+    const [version, selection, generation] = JSON.parse(
+      Buffer.from(first.next_cursor ?? '', 'base64url').toString(),
+    );
+    for (const prefix of ['', 'code-fragments:']) {
+      const cursor = Buffer.from(
+        JSON.stringify([version, selection, prefix + generation.slice(7), 1]),
+      ).toString('base64url');
+      const page = await search({ ...input, cursor });
+      expect(page).toMatchObject({ total: 2, series: [{ code: 'D' }], next_cursor: null });
+      expect(page).not.toHaveProperty('notice');
+    }
+  },
+);
+
+it.each(['SQLite', 'portable'])('applies every token in long %s queries', async (backend) => {
+  if (backend === 'portable')
+    nativeDriver.error = Object.assign(new Error('Missing binding'), { code: 'ERR_DLOPEN_FAILED' });
+  const query = Array.from({ length: 1080 }, (_, i) => `item${i}`).join(' ');
+  publishedRows = [
+    metadataRow('BIG', { NOTES: query }),
+    metadataRow('OTHER', { NOTES: query.replace('item1079', 'other') }),
+  ];
+  const page = await search({ db: 'FM08', query });
+  expect(page).toMatchObject({ total: 1, series: [{ code: 'BIG' }] });
+});
+
+it.each(['SQLite', 'portable'])(
+  'deduplicates the first matching occurrence and batches extra paths on %s',
+  async (backend) => {
+    if (backend === 'portable')
+      nativeDriver.error = Object.assign(new Error('Missing binding'), {
+        code: 'ERR_DLOPEN_FAILED',
+      });
+    publishedRows = [
+      metadataRow('DUP', { FREQUENCY: 'DAILY', LAYER2: 1 }),
+      metadataRow('DUP', { LAYER2: 2 }),
+      metadataRow('DUP', { LAYER2: 3 }),
+      metadataRow('DUP', { LAYER2: 2 }),
+      metadataRow('REST', { NAME_OF_TIME_SERIES: 'DUP rate', CATEGORY: 'Rates' }),
+    ];
+    md09Rows = [metadataRow('DUP')];
+    await getCatalog().refresh(new AbortController().signal);
+    const options = { frequency: 'M', limit: 1 };
+    for (const query of [undefined, 'exchange', 'DUP']) {
+      const first = await search({ ...options, query });
+      expect(first).toMatchObject({
+        total: query === 'exchange' ? 2 : 3,
+        excluded_co_matches: query === 'exchange' ? 1 : 2,
+        series: [
+          {
+            db: 'FM08',
+            code: 'DUP',
+            ordinal: 2,
+            other_layers: [
+              [1, 1, 0, 0, 0],
+              [1, 3, 0, 0, 0],
+            ],
+          },
+        ],
+      });
+      expect(first.next_cursor).toBeTruthy();
+      const next = await search({ ...options, query, cursor: first.next_cursor ?? '' });
+      expect(next.series[0]?.qualified_code).toBe(query ? "MD09'DUP" : "FM08'REST");
+    }
+  },
+);
 
 it('paginates exact bare codes ahead of earlier metadata matches', async () => {
   publishedRows = [metadataRow('OTHER', { NAME_OF_TIME_SERIES: 'FXERD' }), metadataRow('FXERD')];
@@ -305,7 +590,7 @@ it('continues code-fragment cursors in source order across a name and code colli
   );
   const selection = fingerprint(['search', 'rate', 'FM08', undefined, true, 1]);
   const cursor = Buffer.from(
-    JSON.stringify([version, selection, `code-fragments:${generation}`, 1]),
+    JSON.stringify([version, selection, `code-fragments:${generation.split(':').at(-1)}`, 1]),
   ).toString('base64url');
   const input = { db: 'FM08', query: 'rate', limit: 1 };
   const second = await search({ ...input, cursor });
@@ -330,9 +615,9 @@ it('continues a pre-upgrade text cursor with its original match set', async () =
   );
   const query = 'FXERD exchange';
   const oldSelection = fingerprint(['search', query, 'FM08', undefined, true, 1]);
-  const legacyCursor = Buffer.from(JSON.stringify([version, oldSelection, generation, 1])).toString(
-    'base64url',
-  );
+  const legacyCursor = Buffer.from(
+    JSON.stringify([version, oldSelection, generation.split(':').at(-1), 1]),
+  ).toString('base64url');
   const input = { db: 'FM08', query, limit: 1 };
   const legacyPage = await search({ ...input, cursor: legacyCursor });
   expect(legacyPage).toMatchObject({ total: 3, series: [{ code: 'TEXT-B' }], has_more: true });
@@ -354,33 +639,28 @@ it('continues a pre-upgrade text cursor with its original match set', async () =
   });
 });
 
-it('shares qualified search cursors across separators and recognizes CO', async () => {
+it('deduplicates qualified codes across separators and expires pre-upgrade offsets', async () => {
   publishedRows = [metadataRow('USD', { LAYER2: 1 }), metadataRow('USD', { LAYER2: 2 })];
-  const first = await search({ query: "CO'USD", limit: 1 });
-  expect(first).toMatchObject({
-    total: 2,
-    series: [{ db: 'CO', code: 'USD', layer: [1, 1, 0, 0, 0] }],
-    has_more: true,
-  });
-  for (const query of ['co’usd', 'CO＇USD']) {
-    expect(await search({ query, limit: 1, cursor: first.next_cursor ?? '' })).toMatchObject({
-      total: 2,
-      series: [{ db: 'CO', code: 'USD', layer: [1, 2, 0, 0, 0] }],
+  for (const query of ["CO'USD", 'co’usd', 'CO＇USD']) {
+    expect(await search({ query, limit: 1 })).toMatchObject({
+      total: 1,
+      series: [{ db: 'CO', code: 'USD', layer: [1, 1, 0, 0, 0], other_layers: [[1, 2, 0, 0, 0]] }],
       next_cursor: null,
     });
   }
-  const [version, , generation, offset] = JSON.parse(
-    Buffer.from(first.next_cursor ?? '', 'base64url').toString(),
-  );
-  const query = "co'usd";
-  const legacy = fingerprint(['search', query, undefined, undefined, true, 1]);
-  const cursor = Buffer.from(JSON.stringify([version, legacy, generation, offset])).toString(
-    'base64url',
-  );
-  expect(await search({ query, limit: 1, cursor })).toMatchObject({
-    series: [{ db: 'CO', code: 'USD', layer: [1, 2, 0, 0, 0] }],
-    next_cursor: null,
-  });
+  for (const [query, db, generation] of [
+    ["co'usd", undefined, 'old'],
+    [undefined, 'CO', 'old'],
+    ['usd', 'CO', 'ranked:old'],
+  ] as const) {
+    const legacy = fingerprint(['search', query ?? '', db, undefined, true, 1]);
+    const cursor = Buffer.from(JSON.stringify([1, legacy, generation, 1])).toString('base64url');
+    expectToolError(
+      await runToolContract(bojSearchSeries, { query, db, limit: 1, cursor }),
+      'cursor_expired',
+      'without a cursor',
+    );
+  }
   expect(fetched).toEqual(['CO']);
 });
 
@@ -466,7 +746,7 @@ it('loads one database on demand, paginates bilingual literal matches, and prese
 });
 
 it.each(['SQLite', 'portable'])(
-  'ranks every occurrence across databases on %s without changing the match set',
+  'ranks distinct codes across databases on %s and preserves legacy occurrences',
   async (backend) => {
     if (backend === 'portable')
       nativeDriver.error = Object.assign(new Error('Missing binding'), {
@@ -489,14 +769,17 @@ it.each(['SQLite', 'portable'])(
     const input = { query: 'call rate', limit: 2 };
     let page = await search(input);
     const occurrences: [string, number][] = [];
-    for (let turn = 0; turn < 4; turn++) {
-      expect(page).toMatchObject({ total: 7, excluded_co_matches: 5, has_more: turn < 3 });
+    const [version, selection, generation] = JSON.parse(
+      Buffer.from(page.next_cursor ?? '', 'base64url').toString(),
+    );
+    expect(generation).toMatch(/^series:/);
+    for (let turn = 0; turn < 3; turn++) {
+      expect(page).toMatchObject({ total: 6, excluded_co_matches: 4, has_more: turn < 2 });
       for (const row of page.series) occurrences.push([row.code, row.ordinal]);
       if (page.next_cursor) page = await search({ ...input, cursor: page.next_cursor });
     }
     expect(occurrences).toEqual([
       ['DUP', 3],
-      ['DUP', 4],
       ['FULL', 1],
       ['PREFIX', 2],
       ['CATS', 2],
@@ -504,15 +787,28 @@ it.each(['SQLite', 'portable'])(
       ['CALL', 5],
     ]);
     expect(page.next_cursor).toBeNull();
+    for (const prefix of ['', 'code-fragments:']) {
+      const cursor = Buffer.from(
+        JSON.stringify([version, selection, prefix + generation.slice(7), 2]),
+      ).toString('base64url');
+      const continuation = await search({ ...input, cursor });
+      expect(continuation).toMatchObject({
+        total: prefix ? 7 : 6,
+        excluded_co_matches: prefix ? 5 : 4,
+        series: [
+          { code: 'DUP', ordinal: 3 },
+          { code: 'DUP', ordinal: 4 },
+        ],
+      });
+    }
     const bare = await search({ query: 'call', db: 'FM08', active_only: false });
     expect(bare.series.map((row) => row.code)).toEqual([
       'CALL',
       'DUP',
-      'DUP',
-      'OLD',
       'PREFIX',
       'FIRST',
       'HALF',
+      'OLD',
     ]);
     expect(await search({ query: "FM08'CALL" })).toMatchObject({
       total: 1,
@@ -652,6 +948,37 @@ it('seeks by code for the first active occurrence on a reopened catalog', async 
         .all('MD09', generation.id, JSON.stringify(codes), ...paging)
         .map(({ detail }) => detail);
       expect(details).toContainEqual(expect.stringMatching(/SEARCH occurrence .+\([^)]*\bcode=\?/));
+      expect(details).toContainEqual(
+        expect.stringContaining(
+          'SEARCH r USING INDEX catalog_code_db_generation_idx (code=? AND db=? AND generation=?)',
+        ),
+      );
+    }
+    const start = calls.length;
+    expect(
+      await reopened.select(
+        generation,
+        { exactMode: 'only', exact: 'SAME', activeOnly: true },
+        1,
+        1,
+        signal,
+      ),
+    ).toMatchObject({ total: 2, rows: [{ ordinal: 4 }] });
+    const exactQueries = calls
+      .slice(start)
+      .map(([sql]) => sql)
+      .filter((sql) => sql.includes('r.code = ?'));
+    expect(exactQueries).toHaveLength(2);
+    for (const sql of exactQueries) {
+      const details = handle
+        .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .all('MD09', generation.id, 'SAME', ...(sql.includes('LIMIT') ? [1, 1] : []))
+        .map(({ detail }) => detail);
+      expect(details).toContainEqual(
+        expect.stringContaining(
+          'SEARCH r USING INDEX catalog_code_db_generation_idx (code=? AND db=? AND generation=?)',
+        ),
+      );
     }
     expect(await reopened.select(generation, filter, 1, 2, signal)).toEqual({ total: 2, rows: [] });
     expect(
@@ -1004,7 +1331,10 @@ it('serves static reference pages on a cold catalog', async () => {
   expect(first).toMatchObject({
     total: 4,
     entries: [
-      { url: 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm' },
+      {
+        url: 'https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm',
+        description: expect.stringContaining('boj_get_jgb_yields'),
+      },
       { url: 'https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm' },
     ],
   });
@@ -1029,8 +1359,18 @@ it('serves static reference pages on a cold catalog', async () => {
     entries: expect.arrayContaining([expect.objectContaining({ code: 'MADR1Z@D', db: 'IR01' })]),
   });
   expect(await read({ topic: 'attribution' })).toMatchObject({
-    total: 1,
-    entries: [{ url: 'https://www.stat-search.boj.or.jp/info/api_notice_en.pdf' }],
+    total: 3,
+    entries: [
+      { url: 'https://www.stat-search.boj.or.jp/info/api_notice_en.pdf' },
+      {
+        url: 'https://www.boj.or.jp/en/copyright.htm',
+        description: expect.stringContaining('not for commercial reproduction'),
+      },
+      {
+        url: 'https://www.mof.go.jp/english/notice.htm',
+        description: expect.stringContaining('Processed from Ministry of Finance'),
+      },
+    ],
   });
   expect(fetched).toEqual([]);
 });

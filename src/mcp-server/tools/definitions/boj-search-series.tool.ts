@@ -29,12 +29,10 @@ import {
 } from '../boj-schemas.js';
 
 // A continuation must use both the match set and the order that produced its offset.
-function textOrder(generation: string | undefined) {
-  if (generation === undefined) return 'ranked';
-  for (const order of ['ranked', 'code-fragments'] as const) {
-    if (generation.startsWith(`${order}:`)) return order;
-  }
-  return 'metadata';
+function searchOrder(generation: string | undefined, text: boolean) {
+  if (generation === undefined || generation.startsWith('series:')) return 'ranked';
+  if (!text || generation.startsWith('ranked:')) throw generationChanged();
+  return generation.startsWith('code-fragments:') ? 'code-fragments' : 'metadata';
 }
 
 export const bojSearchSeries = tool('boj_search_series', {
@@ -43,7 +41,7 @@ export const bojSearchSeries = tool('boj_search_series', {
   annotations: readAnnotations,
   input: z.object({
     query: optionalText(
-      "Bare code, qualified DB'CODE identifier or literal search words. Each word must match the code or bilingual metadata. Exact codes rank first, then whole English name words, word starts in English names or categories, and other substrings.",
+      "Bare code, qualified DB'CODE or bilingual keywords. Each token matches a code fragment or metadata phrase. Common abbreviations and currency pairs such as USD/JPY also match their published wording. Exact codes rank first. Within recent then older results, whole English name words precede word starts and substrings.",
     ),
     db: optionalText('BOJ database code, such as FM08 for foreign exchange.'),
     frequency: optionalText(
@@ -78,6 +76,13 @@ export const bojSearchSeries = tool('boj_search_series', {
   enrichment: pageNotice,
   errors: [
     {
+      reason: 'invalid_query',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Every query token reduces to ignored punctuation.',
+      recovery: 'Enter a series code or searchable words, or omit query to browse.',
+    },
+    {
       reason: 'invalid_database',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
@@ -102,7 +107,7 @@ export const bojSearchSeries = tool('boj_search_series', {
       reason: 'cursor_expired',
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The catalog revision changed since the previous search page.',
+      when: 'The catalog revision or search order changed since the previous page.',
       recovery: 'Repeat the original call without a cursor.',
     },
     {
@@ -128,22 +133,24 @@ export const bojSearchSeries = tool('boj_search_series', {
         ? selectionKey(input.query)
         : undefined;
     const position = readPosition(input.cursor, selection, legacy);
-    const order = query && !qualified ? textOrder(position.generation) : undefined;
-    const result = await getCatalog().search(
+    const order = searchOrder(position.generation, Boolean(query && !qualified));
+    const { expanded, ...result } = await getCatalog().search(
       {
         ...(query && { query }),
         ...(db && { db }),
         ...(frequency && { frequency }),
         activeOnly: input.active_only,
-        ...(order && { order }),
+        order,
         limit,
         offset: position.offset,
       },
       ctx.signal,
     );
     const base = { attribution: BOJ_ATTRIBUTION };
-    if (input.limit > limit)
-      ctx.enrich.notice(`Requested ${input.limit} series; applied ${limit}.`);
+    const notices = [];
+    if (input.limit > limit) notices.push(`Requested ${input.limit} series; applied ${limit}.`);
+    if (expanded.length) notices.push(`Expanded ${expanded.join(', ')}.`);
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
     if (result.status !== 'ready')
       return {
         ...base,
@@ -157,8 +164,8 @@ export const bojSearchSeries = tool('boj_search_series', {
         stale: [],
         hint: catalogHint(result.status),
       };
-    const generation =
-      order && order !== 'metadata' ? `${order}:${result.generation}` : result.generation;
+    const prefix = order === 'ranked' ? 'series:' : order === 'metadata' ? '' : 'code-fragments:';
+    const generation = `${prefix}${result.generation}`;
     checkGeneration(position.generation, generation, generationChanged);
     const cursor = nextPosition(
       selection,

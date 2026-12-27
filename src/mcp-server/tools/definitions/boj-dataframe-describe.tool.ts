@@ -6,22 +6,25 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { internalError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { missingBojCanvasTable, withBojCanvas } from '@/services/boj-canvas.js';
+import { canvasAttribution, missingBojCanvasTable, withBojCanvas } from '@/services/boj-canvas.js';
 import { decodeBojCanvasCursor, encodeBojCanvasCursor } from '@/services/boj-canvas-cursor.js';
 import { qualifiedCode } from '@/services/boj-catalog-model.js';
-import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
-import { optionalText, qualifiedCodeSchema } from '../boj-schemas.js';
+import { optionalText } from '../boj-schemas.js';
 
 const seriesSchema = z
   .object({
-    db: z.string().describe('BOJ database identifier.'),
-    code: z.string().describe('BOJ series code.'),
-    qualified_code: qualifiedCodeSchema,
-    name: z.string().describe('Published series name.'),
+    db: z.string().describe('BOJ database identifier or MOF for bond yields.'),
+    code: z.string().describe('BOJ series code or maturity for boj_get_jgb_yields.'),
+    qualified_code: z
+      .string()
+      .describe(
+        "DB'CODE identifier. For MOF, pass only code in maturities to boj_get_jgb_yields. For BOJ, pass qualified_code to boj_get_series_observations.",
+      ),
+    name: z.string().describe('Series name.'),
     unit: z.string().describe('Published measurement unit.'),
-    frequency: z.string().describe('Native BOJ observation frequency.'),
-    recorded_start: z.string().nullable().describe('First period in the catalog.'),
-    recorded_end: z.string().nullable().describe('Last period in the catalog.'),
+    frequency: z.string().describe('Native observation frequency.'),
+    recorded_start: z.string().nullable().describe('First period covered by the source.'),
+    recorded_end: z.string().nullable().describe('Last period covered by the source.'),
     staged_start: z.string().nullable().describe('First period in the staged window.'),
     staged_end: z.string().nullable().describe('Last period in the staged window.'),
     last_update: z.string().nullable().describe('Source revision reported for this series.'),
@@ -89,7 +92,7 @@ export const bojDataframeDescribe = tool('boj_dataframe_describe', {
           .describe('Staged table and one page of its series manifest.'),
       )
       .describe('Staged table metadata and series manifests.'),
-    attribution: z.string().describe('Bank of Japan source credit.'),
+    attribution: z.string().describe('Source credits for all tables on the canvas.'),
   }),
   errors: [
     {
@@ -161,7 +164,7 @@ export const bojDataframeDescribe = tool('boj_dataframe_describe', {
         requested_limit: input.limit,
         applied_limit: limit,
         tables,
-        attribution: BOJ_ATTRIBUTION,
+        attribution: canvasAttribution(manifests),
       };
     });
   },

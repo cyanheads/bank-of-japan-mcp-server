@@ -13,6 +13,7 @@ import {
   timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
+import { BoundedCache } from '@cyanheads/mcp-ts-core/utils';
 import { JSONParser, TokenType } from '@streamparser/json';
 import {
   type BranchFrequency,
@@ -25,9 +26,14 @@ const base = 'https://www.stat-search.boj.or.jp/api/v1/';
 const startIntervalMs = 2_000;
 const pageDeadlineMs = 25_000;
 const metadataDeadlineMs = 180_000;
-const cacheLifetimeMs = 60_000;
-const maxCachedPages = 16;
-const pageCache = new Map<string, { expiresAt: number; value: DataPage }>();
+const pageCache = new BoundedCache<DataPage>({
+  name: 'boj-observation-pages',
+  ttlMs: 60_000,
+  now: () => performance.now(),
+  maxEntries: 16,
+  // Allow roughly 8 MiB per full 60,000-point page, including series metadata.
+  maxBytes: 128 * 1024 * 1024,
+});
 let nextStart = 0;
 
 type Endpoint = 'getMetadata' | 'getDataCode' | 'getDataLayer';
@@ -197,8 +203,8 @@ async function pause(ms: number, signal: AbortSignal): Promise<void> {
   }
 }
 
-/** Dispatch the request as soon as the process-wide BOJ start slot becomes free. */
-async function startRequest(url: URL, signal: AbortSignal): Promise<Response> {
+/** Share the BOJ start interval across statistical exports and official policy pages. */
+export async function waitForBoj(signal: AbortSignal): Promise<void> {
   for (;;) {
     signal.throwIfAborted();
     const now = performance.now();
@@ -208,6 +214,10 @@ async function startRequest(url: URL, signal: AbortSignal): Promise<Response> {
     }
     await pause(nextStart - now, signal);
   }
+}
+
+async function startRequest(url: URL, signal: AbortSignal): Promise<Response> {
+  await waitForBoj(signal);
   let response: Response;
   try {
     response = await fetch(url, {
@@ -247,6 +257,14 @@ async function readJson(response: Response, signal: AbortSignal): Promise<unknow
   }
 }
 
+/** Respect BOJ Retry-After headers in seconds or HTTP-date form, bounded by the request budget. */
+export function bojRetryAfterMs(response: Response): number {
+  const header = response.headers.get('retry-after');
+  if (header === null) return 0;
+  const wait = /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now();
+  return Number.isNaN(wait) ? 0 : Math.min(Math.max(wait, 0), 10_000);
+}
+
 async function checkHttp(
   response: Response,
   signal: AbortSignal,
@@ -255,13 +273,7 @@ async function checkHttp(
   if (response.status === 200) return;
   const { status } = response;
   if (status === 408 || status === 429 || status >= 500) {
-    const header = response.headers.get('retry-after');
-    const wait =
-      header === null
-        ? 0
-        : /^\d+$/.test(header)
-          ? Number(header) * 1_000
-          : Date.parse(header) - Date.now();
+    const wait = bojRetryAfterMs(response);
     let cause =
       status === 429
         ? rateLimited('The Bank of Japan is throttling exports.', {
@@ -282,7 +294,7 @@ async function checkHttp(
           cause = error;
       }
     }
-    throw new TransientFailure(cause, Number.isNaN(wait) ? 0 : Math.min(Math.max(wait, 0), 10_000));
+    throw new TransientFailure(cause, wait);
   }
   checkResult(await readJson(response, signal), status, codes);
   throw upstreamShape();
@@ -586,12 +598,10 @@ async function dataPage(
 ): Promise<DataPage> {
   caller.throwIfAborted();
   const cacheKey = url.toString();
-  const cached = pageCache.get(cacheKey);
-  if (!fresh && cached && cached.expiresAt > performance.now()) {
-    // A catalog revision can change the expected series roster while the request URL stays the same.
-    if (cached.value.series.every(({ code, frequency }) => expected.get(code) === frequency))
-      return cached.value;
-  }
+  // Catalog revisions can change the expected roster for the same URL. Only share validated pages.
+  const cached = fresh ? undefined : pageCache.get(cacheKey);
+  if (cached?.series.every(({ code, frequency }) => expected.get(code) === frequency))
+    return cached;
   const signal = AbortSignal.any([caller, AbortSignal.timeout(pageDeadlineMs)]);
   for (let attempt = 1; ; attempt++) {
     try {
@@ -600,15 +610,7 @@ async function dataPage(
       const body = await readJson(response, signal);
       const page = decodePage(body, response.status, url, expected, codes);
       signal.throwIfAborted();
-      for (const [key, entry] of pageCache) {
-        if (entry.expiresAt <= performance.now()) pageCache.delete(key);
-      }
-      pageCache.delete(cacheKey);
-      if (pageCache.size >= maxCachedPages) {
-        const oldest = pageCache.keys().next();
-        if (!oldest.done) pageCache.delete(oldest.value);
-      }
-      pageCache.set(cacheKey, { expiresAt: performance.now() + cacheLifetimeMs, value: page });
+      pageCache.set(cacheKey, page);
       return page;
     } catch (error) {
       await recover(error, attempt, caller, signal);

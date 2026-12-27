@@ -1,6 +1,7 @@
 /** Catalog row shape, persisted generation metadata, and shared lookup predicates. */
 import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { foldedText, type SearchRanks, type SearchTerm } from './boj-catalog-search.js';
 import type { MetadataRow } from './boj-client.js';
 import { parseFrequency } from './boj-period.js';
 
@@ -37,6 +38,23 @@ export const catalogRowSchema = z.object({
 
 export type CatalogRow = z.infer<typeof catalogRowSchema>;
 export type SeriesMetadata = CatalogRow & { publication: string };
+export type SearchSeries = SeriesMetadata & { other_layers?: number[][] };
+
+/** Collect each additional hierarchy path once in source order for this database's page. */
+export function pageLayers(rows: readonly SearchSeries[]) {
+  const entries = new Map(
+    rows.map((row) => [row.code, { row, seen: new Set([row.layer.join('.')]) }]),
+  );
+  return (code: string, layer: number[]) => {
+    const entry = entries.get(code);
+    if (!entry) return;
+    const path = layer.join('.');
+    if (entry.seen.has(path)) return;
+    entry.seen.add(path);
+    entry.row.other_layers ??= [];
+    entry.row.other_layers.push(layer);
+  };
+}
 
 /** The database-scoped spelling accepted by BOJ data requests. */
 export function qualifiedCode(db: string, code: string): string {
@@ -65,6 +83,7 @@ export interface CatalogFilter {
   layer?: readonly LayerPosition[];
   metadataOnly?: boolean;
   ordinals?: readonly number[];
+  terms?: readonly SearchTerm[];
   tokens?: readonly string[];
   uniqueCodes?: boolean;
 }
@@ -79,6 +98,11 @@ export interface BranchRows {
 }
 
 export interface CatalogStorage {
+  addLayers(
+    snapshot: CatalogGeneration,
+    rows: readonly SearchSeries[],
+    signal: AbortSignal,
+  ): void | Promise<void>;
   branch(
     generation: CatalogGeneration,
     layer: readonly LayerPosition[],
@@ -96,7 +120,7 @@ export interface CatalogStorage {
   generation(db: string): CatalogGeneration | undefined | Promise<CatalogGeneration | undefined>;
   rank(
     snapshot: CatalogGeneration,
-    filter: CatalogFilter & { tokens: readonly string[] },
+    filter: CatalogFilter & { terms: readonly SearchTerm[] },
     signal: AbortSignal,
   ): SearchRanks | Promise<SearchRanks>;
   replace(db: string, signal: AbortSignal, force: boolean, checkpoint?: string): Promise<void>;
@@ -125,31 +149,6 @@ export function refreshDay(at = Date.now()): string {
 /** NFKC folds full-width forms while literal matching preserves punctuation. */
 export function normalizeSearch(value: string): string {
   return value.normalize('NFKC').toLowerCase();
-}
-
-/** Keep just the ordinals until the page boundaries are known across all databases. */
-export type SearchRanks = { whole: number[]; prefix: number[]; substring: number[] };
-
-function searchWords(value: string) {
-  return normalizeSearch(value).match(/[\p{L}\p{M}\p{N}]+/gu) ?? [];
-}
-
-/** Rank only rows already matched by the literal predicate. No query text becomes a pattern. */
-export function searchRank(
-  { name, category }: Pick<CatalogRow, 'name' | 'category'>,
-  tokens: readonly string[],
-): keyof SearchRanks {
-  const words = searchWords(name);
-  if (tokens.every((token) => words.some((word) => word === token || word === `${token}s`)))
-    return 'whole';
-  const categories = searchWords(category);
-  return tokens.every(
-    (token) =>
-      words.some((word) => word.startsWith(token)) ||
-      categories.some((word) => word.startsWith(token)),
-  )
-    ? 'prefix'
-    : 'substring';
 }
 
 export function searchText(row: CatalogRow): string {
@@ -191,13 +190,24 @@ export function matchesLayer(row: CatalogRow, layer: readonly LayerPosition[]): 
   );
 }
 
-export function matchesCatalogRow(row: CatalogRow, filter: Omit<CatalogFilter, 'codes'>): boolean {
+export function matchesCatalogRow(
+  row: CatalogRow,
+  filter: Omit<CatalogFilter, 'codes'>,
+  folded?: string,
+): boolean {
   if (Boolean(filter.headers) !== (row.code === '')) return false;
   if (filter.activeOnly && row.discontinued) return false;
   if (filter.frequency && !matchesFrequency(row.frequency, filter.frequency)) return false;
   if (filter.layer && !matchesLayer(row, filter.layer)) return false;
   if (filter.exactMode === 'only') return row.code === filter.exact;
   if (filter.exactMode === 'exclude' && row.code === filter.exact) return false;
+  if (filter.terms?.length) {
+    const text = folded ?? foldedText(row);
+    return filter.terms.every(
+      ({ code, alternatives }) =>
+        row.code.includes(code) || alternatives.some(({ phrase }) => text.includes(phrase)),
+    );
+  }
   if (!filter.tokens?.length) return true;
   const haystack = searchText(row);
   return filter.tokens.every(

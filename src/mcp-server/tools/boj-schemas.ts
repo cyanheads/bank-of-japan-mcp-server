@@ -16,6 +16,10 @@ export const qualifiedCodeSchema = z
 export const qualifiedSeriesSchema = seriesSchema
   .extend({
     qualified_code: qualifiedCodeSchema,
+    other_layers: z
+      .array(catalogRowSchema.shape.layer)
+      .optional()
+      .describe('Additional distinct hierarchy paths for this code in published order.'),
     recorded_start: z
       .string()
       .nullable()
@@ -118,5 +122,5 @@ export const pageNotice = {
   notice: z
     .string()
     .optional()
-    .describe('Page-size adjustment when the requested limit exceeds the cap.'),
+    .describe('Page-size adjustment or search term expansions when applicable.'),
 };

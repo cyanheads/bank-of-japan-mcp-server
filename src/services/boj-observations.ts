@@ -8,13 +8,13 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { checkBojCanvas, stageBojWindow } from './boj-canvas.js';
-import type {
-  CatalogPending,
-  CatalogStaleness,
-  SeriesMetadata,
-  TankanUnavailable,
+import {
+  type CatalogPending,
+  type CatalogStaleness,
+  TANKAN_CODE,
+  type TankanUnavailable,
 } from './boj-catalog.js';
-import { qualifiedCode } from './boj-catalog-model.js';
+import { qualifiedCode, type SeriesMetadata } from './boj-catalog-model.js';
 import { dataCodePage, dataLayerPage } from './boj-client.js';
 import { BOJ_ATTRIBUTION } from './boj-databases.js';
 import {
@@ -87,9 +87,13 @@ type Spool = {
 
 /** The series_limit default and cap of each observation tool. */
 export const SERIES_LIMITS = {
-  boj_get_series_observations: { default: 1, cap: 250 },
-  boj_get_tankan: { default: 4, cap: 25 },
+  boj_get_series_observations: { default: 1, cap: 250, codeDefaultCap: 10 },
+  boj_get_tankan: { default: 4, cap: 250 },
 } as const;
+
+/** BOJ uses the target quarter, even when the forecast came from the previous survey. */
+export const FORECAST_NOTE =
+  'BOJ dates quarterly Tankan forecasts at the quarter they predict. Compare them with actuals for the same quarter. The latest complete survey can include a forecast one quarter beyond the latest actual.';
 
 const retryMs = 30 * 60_000;
 const callBudgetMs = 35_000;
@@ -533,7 +537,9 @@ export async function runBojObservations(
     const { selection, rows, reportedMissing } = spool;
     const shared = {
       ...base,
-      ...(selection.unavailable && { unavailable: selection.unavailable }),
+      ...(selection.unavailable && spool.offset === 0 && { unavailable: selection.unavailable }),
+      ...(selection.unavailable &&
+        spool.offset > 0 && { unavailable_count: selection.unavailable.length }),
       stale: selection.stale,
     };
     if (spool.requests.length) {
@@ -569,12 +575,23 @@ export async function runBojObservations(
     )
       throw invalidCursor('cursor_mismatch');
     const series = [];
+    const publications = new Map<string, string>();
+    const groups = new Map<string, { notes: string; notesJa: string; codes: string[] }>();
     for (const row of done) {
       if (slice > 0 && visible(row) <= slice * limit) continue;
       const observations = await sliceSeries(row, slice * limit, limit, includeNulls, ctx.signal);
+      const { publication, notes, notesJa, start: _start, end: _end, ...metadata } = row.metadata;
+      const qualified_code = qualifiedCode(metadata.db, metadata.code);
+      publications.set(metadata.db, publication);
+      if (notes || notesJa) {
+        const pair = JSON.stringify([notes, notesJa]);
+        const group = groups.get(pair);
+        if (group) group.codes.push(qualified_code);
+        else groups.set(pair, { notes, notesJa, codes: [qualified_code] });
+      }
       series.push({
-        ...row.metadata,
-        qualified_code: qualifiedCode(row.metadata.db, row.metadata.code),
+        ...metadata,
+        qualified_code,
         recorded_start: row.recordedStart,
         recorded_end: row.recordedEnd,
         observations,
@@ -587,6 +604,7 @@ export async function runBojObservations(
       spool.staging = await stageBojWindow(
         {
           ...(canvasId && { canvasId }),
+          tankan: toolName === 'boj_get_tankan',
           rows: windowRows(done, ctx.signal),
           series: windowManifest(done),
         },
@@ -601,6 +619,12 @@ export async function runBojObservations(
       status: 'ready' as const,
       truncated: overflow || hasMoreSeries || Boolean(selection.unprocessed_codes?.length),
       series,
+      databases: Array.from(publications, ([db, publication]) => ({ db, publication })),
+      notes: [...groups.values()],
+      ...(series.some(
+        ({ db, frequency, code }) =>
+          db === 'CO' && frequency === 'Q' && TANKAN_CODE.test(code) && code[15] === '1',
+      ) && { forecast_note: FORECAST_NOTE }),
       series_total: selection.total - (rows.length - done.length),
       window_count: done.reduce((count, row) => count + row.count, 0),
       null_count: done.reduce((count, row) => count + row.nullCount, 0),

@@ -8,6 +8,9 @@ import { addAbortListener } from 'node:events';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { CanvasInstance, ColumnSchema, DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { McpError, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { BOJ_ATTRIBUTION, MOF_ATTRIBUTION } from './boj-databases.js';
+import { periodDates } from './boj-period.js';
+import { decodeTankan } from './boj-tankan-codebook.js';
 
 /** Identity and descriptive metadata common to staged rows and the manifest. */
 type SeriesIdentity = {
@@ -40,7 +43,39 @@ const columns: ColumnSchema[] = [
   { name: 'frequency', type: 'VARCHAR', nullable: false },
   { name: 'period', type: 'VARCHAR', nullable: false },
   { name: 'value', type: 'DOUBLE', nullable: true },
+  { name: 'period_start', type: 'DATE', nullable: false },
+  { name: 'period_end', type: 'DATE', nullable: false },
 ];
+
+const labels = [
+  'item',
+  'series_type',
+  'aggregation',
+  'industry',
+  'size',
+  'horizon',
+  'detail_item',
+] as const;
+const tankanColumns = [
+  ...columns,
+  ...labels.map((name): ColumnSchema => ({ name, type: 'VARCHAR', nullable: true })),
+];
+
+type StagingRows = Iterable<BojCanvasRow> | AsyncIterable<BojCanvasRow>;
+
+async function* stagedRows(rows: StagingRows, tankan: boolean) {
+  // The spool streams consecutive periods of each series together.
+  let previousCode: string | undefined;
+  let dimensions: Record<string, string | null> | undefined;
+  for await (const row of rows) {
+    if (tankan && row.code !== previousCode) {
+      const decoded = decodeTankan(row.code);
+      dimensions = Object.fromEntries(labels.map((name) => [name, decoded[name].label ?? null]));
+      previousCode = row.code;
+    }
+    yield { ...row, ...periodDates(row.frequency, row.period), ...dimensions };
+  }
+}
 
 const unavailableHint =
   'Set CANVAS_PROVIDER_TYPE=duckdb on a supported npm install or HTTP deployment that includes DuckDB. Desktop bundles support inline observation continuation.';
@@ -165,7 +200,8 @@ export async function withBojCanvas<T>(
 export async function stageBojWindow(
   input: {
     canvasId?: string;
-    rows: AsyncIterable<BojCanvasRow>;
+    tankan?: boolean;
+    rows: StagingRows;
     series: readonly BojCanvasSeries[];
   },
   ctx: Context,
@@ -176,10 +212,14 @@ export async function stageBojWindow(
   return withCanvas(service, input.canvasId, ctx, async (instance, state) => {
     const name = `boj_${randomUUID().replaceAll('-', '')}`;
     try {
-      const table = await instance.registerTable(name, input.rows, {
-        schema: columns,
-        signal: ctx.signal,
-      });
+      const table = await instance.registerTable(
+        name,
+        stagedRows(input.rows, input.tankan ?? false),
+        {
+          schema: input.tankan ? tankanColumns : columns,
+          signal: ctx.signal,
+        },
+      );
       try {
         state.manifests.set(name, structuredClone(input.series));
       } catch (error) {
@@ -205,20 +245,35 @@ export async function stageBojWindow(
   });
 }
 
-/** Drop a staged table and its manifest, treating an absent canvas as an absent table. */
+/** Credit the entire canvas, including series that have no rows in the requested window. */
+export function canvasAttribution(manifests: ReadonlyMap<string, readonly BojCanvasSeries[]>) {
+  let boj = false;
+  let mof = false;
+  for (const series of manifests.values()) {
+    // Each staging call belongs to one provider. Only BOJ selections can resolve no series.
+    if (series[0]?.db === 'MOF') mof = true;
+    else boj = true;
+    if (boj && mof) return `${BOJ_ATTRIBUTION} ${MOF_ATTRIBUTION}`;
+  }
+  return mof ? MOF_ATTRIBUTION : BOJ_ATTRIBUTION;
+}
+
+/** Drop a table and credit the sources visible immediately before removal. */
 export async function dropBojCanvasTable(canvasId: string, name: string, ctx: Context) {
   const service = await requireCanvas();
   try {
     return await withCanvas(service, canvasId, ctx, async (instance, state) => {
+      const attribution = canvasAttribution(state.manifests);
       const removed = await instance.drop(name);
       if (removed) {
         state.manifests.delete(name);
         state.generation++;
       }
-      return removed;
+      return { removed, attribution };
     });
   } catch (error) {
-    if (error instanceof McpError && error.data?.reason === 'canvas_not_found') return false;
+    if (error instanceof McpError && error.data?.reason === 'canvas_not_found')
+      return { removed: false, attribution: BOJ_ATTRIBUTION };
     throw error;
   }
 }

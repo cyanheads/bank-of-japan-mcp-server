@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import {
   defineMirror,
   type MirrorRow,
+  type SqliteHandle,
   type SqliteMirrorStoreSpec,
   type SqlValue,
   type SyncContext,
@@ -19,12 +20,12 @@ import {
   generationChanged,
   generationSchema,
   matchesFrequency,
+  pageLayers,
   refreshDay,
-  type SearchRanks,
-  searchRank,
   searchText,
   toCatalogRow,
 } from './boj-catalog-model.js';
+import { emptyRanks, foldedText, searchRank } from './boj-catalog-search.js';
 import { metadataRows } from './boj-client.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 
@@ -33,6 +34,7 @@ const BATCH_SIZE = 100;
 const INDEXED_SEARCH_MIN_ROWS = 10_000;
 const CODE_INDEX = 'catalog_code_db_generation_idx';
 const CODE_FTS = 'catalog_code_fts';
+const FOLDED_FTS = 'catalog_folded_fts';
 const GENERATION_INDEX = 'catalog_db_generation_idx';
 // Publication markers keep their rowid across refreshes, outside later generations' row spans.
 const generationBounds = `rowid BETWEEN
@@ -62,7 +64,7 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
     params.push(filter.frequency);
   }
   if (filter.activeOnly) where.push('r.discontinued = 0');
-  if (filter.uniqueCodes) {
+  if (filter.uniqueCodes && filter.codes) {
     const active = filter.activeOnly ? 'AND occurrence.discontinued = 0' : '';
     // SQLite favors the ordinal index for MIN, which can scan the generation for each code.
     where.push(
@@ -85,6 +87,36 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
   }
   let indexCandidates = false;
   if (filter.exactMode !== 'only') {
+    const terms = filter.terms ?? [];
+    // Stay under SQLite's expression depth for long requests. Check every remaining
+    // token with a single bound relation instead of emitting a branch per token.
+    const inline = 64;
+    for (const { code, alternatives } of terms.slice(0, inline)) {
+      if (
+        generation.count >= INDEXED_SEARCH_MIN_ROWS &&
+        /^[A-Z0-9]{3,}$/.test(code) &&
+        alternatives.every(({ phrase }) => phrase.length >= 3)
+      ) {
+        const scope = [generation.db, generation.id, generation.db, generation.id];
+        const phrases = alternatives
+          .map(({ phrase }) => `"${phrase.replaceAll('"', '""')}"`)
+          .join(' OR ');
+        where.push(
+          `r.rowid IN (SELECT rowid FROM ${FOLDED_FTS} WHERE ${FOLDED_FTS} MATCH ? AND ${generationBounds} UNION SELECT rowid FROM ${CODE_FTS} WHERE ${CODE_FTS} MATCH ? AND ${generationBounds})`,
+        );
+        params.push(phrases, ...scope, `"${code}"`, ...scope);
+        indexCandidates = true;
+      }
+      const matches = ['instr(r.code, ?) > 0', ...alternatives.map(() => 'instr(r.folded, ?) > 0')];
+      where.push(`(${matches.join(' OR ')})`);
+      params.push(code, ...alternatives.map(({ phrase }) => phrase));
+    }
+    if (terms.length > inline) {
+      where.push(
+        `NOT EXISTS (SELECT 1 FROM json_each(?) AS term WHERE instr(r.code, json_extract(term.value, '$.code'))=0 AND NOT EXISTS (SELECT 1 FROM json_each(term.value, '$.alternatives') AS alt WHERE instr(r.folded, json_extract(alt.value,'$.phrase'))>0))`,
+      );
+      params.push(JSON.stringify(terms.slice(inline)));
+    }
     for (const token of filter.tokens ?? []) {
       const indexed = /^[a-z0-9]{3,}$/.test(token);
       const metadata = 'instr(r.search, ?) > 0';
@@ -109,7 +141,12 @@ function selector(generation: CatalogGeneration, filter: CatalogFilter) {
     }
   }
   // Let the candidate list drive rowid lookups instead of scanning the generation's ordinal index.
-  const source = indexCandidates ? 'catalog AS r NOT INDEXED' : 'catalog AS r';
+  const source =
+    filter.codes || filter.exactMode === 'only'
+      ? `catalog AS r INDEXED BY ${CODE_INDEX}`
+      : indexCandidates
+        ? 'catalog AS r NOT INDEXED'
+        : 'catalog AS r';
   return { sql: `FROM ${source} WHERE ${where.join(' AND ')}`, params };
 }
 
@@ -129,6 +166,24 @@ export function nativeCatalogUnavailable(error: unknown): boolean {
   );
 }
 
+function buildTrigrams(handle: SqliteHandle, table: string, column: string) {
+  handle.exec(`
+    CREATE VIRTUAL TABLE ${table} USING fts5(${column}, content='catalog', tokenize='trigram');
+    INSERT INTO ${table}(${table}) VALUES ('rebuild');
+    CREATE TRIGGER ${table}_insert AFTER INSERT ON catalog BEGIN
+      INSERT INTO ${table}(rowid, ${column}) VALUES (NEW.rowid, NEW.${column});
+    END;
+    CREATE TRIGGER ${table}_delete AFTER DELETE ON catalog BEGIN
+      INSERT INTO ${table}(${table}, rowid, ${column}) VALUES ('delete', OLD.rowid, OLD.${column});
+    END;
+    CREATE TRIGGER ${table}_update AFTER UPDATE ON catalog
+    WHEN OLD.rowid IS NOT NEW.rowid OR OLD.${column} IS NOT NEW.${column} BEGIN
+      INSERT INTO ${table}(${table}, rowid, ${column}) VALUES ('delete', OLD.rowid, OLD.${column});
+      INSERT INTO ${table}(rowid, ${column}) VALUES (NEW.rowid, NEW.${column});
+    END;
+  `);
+}
+
 export async function createSqliteCatalog(directory: string): Promise<CatalogStorage> {
   const spec = {
     path: join(directory, 'catalog.sqlite'),
@@ -143,6 +198,7 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       ordinal: 'INTEGER',
       discontinued: 'INTEGER',
       search: 'TEXT',
+      folded: 'TEXT',
       payload: 'TEXT',
       layer1: 'INTEGER',
       layer2: 'INTEGER',
@@ -152,28 +208,42 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
     },
     fts: ['search'],
     ftsTokenizer: 'trigram',
-    version: 2,
+    version: 3,
     migrations: [
       {
         version: 2,
         up(handle) {
           // Keep the index current even when an older process writes to the same catalog.
-          handle.exec(`
-            CREATE INDEX ${GENERATION_INDEX} ON catalog(db, generation) WHERE ordinal > 0;
-            CREATE VIRTUAL TABLE ${CODE_FTS} USING fts5(code, content='catalog', tokenize='trigram');
-            INSERT INTO ${CODE_FTS}(${CODE_FTS}) VALUES ('rebuild');
-            CREATE TRIGGER ${CODE_FTS}_insert AFTER INSERT ON catalog BEGIN
-              INSERT INTO ${CODE_FTS}(rowid, code) VALUES (NEW.rowid, NEW.code);
-            END;
-            CREATE TRIGGER ${CODE_FTS}_delete AFTER DELETE ON catalog BEGIN
-              INSERT INTO ${CODE_FTS}(${CODE_FTS}, rowid, code) VALUES ('delete', OLD.rowid, OLD.code);
-            END;
-            CREATE TRIGGER ${CODE_FTS}_update AFTER UPDATE ON catalog
-            WHEN OLD.rowid IS NOT NEW.rowid OR OLD.code IS NOT NEW.code BEGIN
-              INSERT INTO ${CODE_FTS}(${CODE_FTS}, rowid, code) VALUES ('delete', OLD.rowid, OLD.code);
-              INSERT INTO ${CODE_FTS}(rowid, code) VALUES (NEW.rowid, NEW.code);
-            END;
-          `);
+          handle.exec(
+            `CREATE INDEX ${GENERATION_INDEX} ON catalog(db, generation) WHERE ordinal > 0;`,
+          );
+          buildTrigrams(handle, CODE_FTS, 'code');
+        },
+      },
+      {
+        version: 3,
+        up(handle) {
+          if (
+            !handle
+              .prepare("SELECT name FROM pragma_table_info('catalog') WHERE name='folded'")
+              .get()
+          ) {
+            handle.exec('ALTER TABLE catalog ADD COLUMN folded TEXT');
+          }
+          const read = handle.prepare<{ rowid: number; payload: string }>(
+            "SELECT rowid,payload FROM catalog WHERE rowid > ? AND code <> '' ORDER BY rowid LIMIT ?",
+          );
+          const update = handle.prepare('UPDATE catalog SET folded = ? WHERE rowid = ?');
+          let after = 0;
+          for (;;) {
+            const batch = read.all(after, BATCH_SIZE);
+            if (!batch.length) break;
+            for (const { rowid, payload } of batch) {
+              update.run(foldedText(catalogRowSchema.parse(JSON.parse(payload))), rowid);
+              after = rowid;
+            }
+          }
+          buildTrigrams(handle, FOLDED_FTS, 'folded');
         },
       },
     ],
@@ -247,6 +317,7 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
             layer5,
             discontinued: Number(row.discontinued),
             search: row.code ? searchText(row) : null,
+            folded: row.code ? foldedText(row) : null,
             payload: JSON.stringify(row),
           });
           if (batch.length === BATCH_SIZE) {
@@ -436,18 +507,61 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
         };
       });
     },
+    addLayers(snapshot, rows, signal) {
+      signal.throwIfAborted();
+      handle.transaction(() => {
+        if (generation(snapshot.db)?.id !== snapshot.id) throw generationChanged();
+        const { sql, params } = selector(snapshot, { codes: rows.map((row) => row.code) });
+        const add = pageLayers(rows);
+        const paths = handle
+          .prepare<{
+            code: string;
+            layer1: number;
+            layer2: number;
+            layer3: number;
+            layer4: number;
+            layer5: number;
+          }>(`SELECT r.code,r.layer1,r.layer2,r.layer3,r.layer4,r.layer5 ${sql} ORDER BY r.ordinal`)
+          .all(...params);
+        for (const row of paths)
+          add(row.code, [row.layer1, row.layer2, row.layer3, row.layer4, row.layer5]);
+      });
+    },
     rank(snapshot, filter, signal) {
       signal.throwIfAborted();
       return handle.transaction(() => {
         if (generation(snapshot.db)?.id !== snapshot.id) throw generationChanged();
         const { sql, params } = selector(snapshot, filter);
+        // With a single MIN, SQLite takes the bare rowid from that first matching ordinal.
+        // Sort only the keys. Broad queries can match the entire Tankan catalog.
         const matches = handle
-          .prepare<{ ordinal: number; name: string; category: string }>(
-            `SELECT r.ordinal, json_extract(r.payload, '$.name') AS name, json_extract(r.payload, '$.category') AS category ${sql} ORDER BY r.ordinal`,
+          .prepare<{ id: number }>(
+            `SELECT r.rowid AS id, MIN(r.ordinal) AS firstOrdinal ${sql} GROUP BY r.code ORDER BY firstOrdinal`,
           )
           .all(...params);
-        const ranks: SearchRanks = { whole: [], prefix: [], substring: [] };
-        for (const row of matches) ranks[searchRank(row, filter.tokens)].push(row.ordinal);
+        const read = handle.prepare<{
+          ordinal: number;
+          folded: string;
+          frequency: string;
+          end: string;
+          discontinued: number;
+        }>(
+          `SELECT ordinal, folded, frequency, discontinued, json_extract(payload, '$.end') AS end FROM catalog WHERE rowid IN (SELECT value FROM json_each(?)) ORDER BY ordinal`,
+        );
+        const ranks = emptyRanks();
+        for (let offset = 0; offset < matches.length; offset += BATCH_SIZE) {
+          signal.throwIfAborted();
+          const ids = matches.slice(offset, offset + BATCH_SIZE).map(({ id }) => id);
+          for (const row of read.all(JSON.stringify(ids)))
+            ranks[
+              searchRank(
+                { ...row, discontinued: Boolean(row.discontinued) },
+                snapshot.publication,
+                row.folded,
+                filter.terms,
+              )
+            ].push(row.ordinal);
+        }
         return ranks;
       });
     },
@@ -456,15 +570,25 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       return handle.transaction(() => {
         if (generation(snapshot.db)?.id !== snapshot.id) throw generationChanged();
         const { sql, params } = selector(snapshot, filter);
+        const distinct = filter.uniqueCodes && !filter.codes;
         const count = handle
-          .prepare<{ total: number }>(`SELECT COUNT(*) AS total ${sql}`)
+          .prepare<{ total: number }>(
+            `SELECT COUNT(${distinct ? 'DISTINCT r.code' : '*'}) AS total ${sql}`,
+          )
           .get(...params);
         if (!count) throw new Error('Catalog query failed to return its count.');
         const rows =
           limit > 0 && offset < count.total
             ? handle
                 .prepare<{ payload: string }>(
-                  `SELECT r.payload ${sql} ORDER BY r.ordinal LIMIT ? OFFSET ?`,
+                  distinct
+                    ? `WITH page AS MATERIALIZED (
+                         SELECT r.rowid AS id, MIN(r.ordinal) AS firstOrdinal ${sql}
+                         GROUP BY r.code ORDER BY firstOrdinal LIMIT ? OFFSET ?
+                       )
+                       SELECT item.payload FROM page CROSS JOIN catalog AS item
+                       WHERE item.rowid = page.id ORDER BY page.firstOrdinal`
+                    : `SELECT r.payload ${sql} ORDER BY r.ordinal LIMIT ? OFFSET ?`,
                 )
                 .all(...params, limit, offset)
                 .map(({ payload }) => ({
@@ -493,6 +617,9 @@ export async function createSqliteCatalog(directory: string): Promise<CatalogSto
       check.transaction(() => {
         check
           .prepare(`INSERT INTO ${CODE_FTS}(${CODE_FTS}, rank) VALUES ('integrity-check', 1)`)
+          .run();
+        check
+          .prepare(`INSERT INTO ${FOLDED_FTS}(${FOLDED_FTS}, rank) VALUES ('integrity-check', 1)`)
           .run();
         const markers = check.prepare<{ payload: string }>(
           'SELECT payload FROM catalog WHERE id = ?',

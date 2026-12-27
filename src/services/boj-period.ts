@@ -88,17 +88,12 @@ const boundMatcher = new RegExp(`^${boundSyntax.source}$`);
 /** JSON Schema syntax for raw bounds, including the padding and blanks the tools normalize. */
 export const dateBoundPattern = `^\\s*(?:${boundSyntax.source})?\\s*$`;
 
-function bound(value: string, frequency: BranchFrequency, end: boolean) {
+function calendarDay(value: string, frequency: string, end: boolean) {
   const match = boundMatcher.exec(value);
   if (!match) {
     throw validationError(`Invalid BOJ date bound ${value}.`, { reason: 'invalid_period' });
   }
   const year = Number(match[1]);
-  if (year < 1850 || year > 2050) {
-    throw validationError(`BOJ date bound ${value} is outside the supported years 1850 to 2050.`, {
-      reason: 'invalid_period',
-    });
-  }
   const [, , monthText, dayText, quarter, half] = match;
   const fiscal = frequency === 'FY' || frequency === 'FH';
   let month = end ? 12 : 1;
@@ -118,12 +113,33 @@ function bound(value: string, frequency: BranchFrequency, end: boolean) {
     throw validationError(`Invalid calendar date ${value}.`, { reason: 'invalid_period' });
   }
   const periodYear = fiscal && month < 4 ? calendarYear - 1 : calendarYear;
+  const isoDay = `${calendarYear}-${padded(month)}-${padded(day)}`;
+  return { year, periodYear, month, isoDay };
+}
+
+/** Inclusive dates for a decoded native BOJ period, independent of caller date limits. */
+export function periodDates(frequency: string, period: string) {
+  if (frequency === 'D' || frequency.startsWith('W')) {
+    return { period_start: period, period_end: period };
+  }
+  return {
+    period_start: calendarDay(period, frequency, false).isoDay,
+    period_end: calendarDay(period, frequency, true).isoDay,
+  };
+}
+
+function bound(value: string, frequency: BranchFrequency, end: boolean) {
+  const { year, periodYear, month, isoDay } = calendarDay(value, frequency, end);
+  if (year < 1850 || year > 2050) {
+    throw validationError(`BOJ date bound ${value} is outside the supported years 1850 to 2050.`, {
+      reason: 'invalid_period',
+    });
+  }
   if (periodYear < 1850 || periodYear > 2050) {
     throw validationError(`Date ${value} maps outside BOJ's supported ${frequency} years.`, {
       reason: 'invalid_period',
     });
   }
-  const isoDay = `${calendarYear}-${padded(month)}-${padded(day)}`;
   let requestDate: string;
   switch (frequency) {
     case 'CY':

@@ -1,6 +1,6 @@
 # bank-of-japan-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 04:14:48
+Generated on: 2026-12-27 17:50:50
 
 ```text
 bank-of-japan-mcp-server/
@@ -134,7 +134,6 @@ bank-of-japan-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -151,11 +150,13 @@ bank-of-japan-mcp-server/
 │   │       │   ├── boj-dataframe-describe.tool.ts
 │   │       │   ├── boj-dataframe-drop.tool.ts
 │   │       │   ├── boj-dataframe-query.tool.ts
+│   │       │   ├── boj-get-jgb-yields.tool.ts
 │   │       │   ├── boj-get-policy-rates.tool.ts
 │   │       │   ├── boj-get-series-observations.tool.ts
 │   │       │   ├── boj-get-tankan.tool.ts
 │   │       │   ├── boj-list-reference.tool.ts
 │   │       │   └── boj-search-series.tool.ts
+│   │       ├── boj-empty-selection.ts
 │   │       ├── boj-observation-schemas.ts
 │   │       └── boj-schemas.ts
 │   ├── services/
@@ -164,18 +165,24 @@ bank-of-japan-mcp-server/
 │   │   ├── boj-canvas.ts
 │   │   ├── boj-catalog-flat.ts
 │   │   ├── boj-catalog-model.ts
+│   │   ├── boj-catalog-search.ts
 │   │   ├── boj-catalog-sqlite.ts
 │   │   ├── boj-catalog.ts
 │   │   ├── boj-client.ts
+│   │   ├── boj-current-policy.ts
 │   │   ├── boj-databases.ts
+│   │   ├── boj-meetings.ts
 │   │   ├── boj-observations-plan.ts
 │   │   ├── boj-observations-spool.ts
 │   │   ├── boj-observations.ts
 │   │   ├── boj-pagination.ts
 │   │   ├── boj-period.ts
+│   │   ├── boj-policy-pages.ts
 │   │   ├── boj-policy-rates.ts
 │   │   ├── boj-runtime.ts
-│   │   └── boj-tankan-codebook.ts
+│   │   ├── boj-tankan-codebook.ts
+│   │   ├── boj-tankan-selector.ts
+│   │   └── jgb-yields.ts
 │   ├── catalog-cli.ts
 │   └── index.ts
 ├── tests/
@@ -186,7 +193,9 @@ bank-of-japan-mcp-server/
 │   │   ├── boj-catalog-loading.test.ts
 │   │   ├── boj-catalog-sqlite.test.ts
 │   │   ├── boj-dataframe.test.ts
+│   │   ├── boj-discovery-tankan.test.ts
 │   │   ├── boj-discovery.test.ts
+│   │   ├── boj-jgb-yields.test.ts
 │   │   ├── boj-observations.test.ts
 │   │   ├── boj-staging.test.ts
 │   │   └── usage-reporting.test.ts
@@ -197,7 +206,8 @@ bank-of-japan-mcp-server/
 │   │   └── boj-period.test.ts
 │   ├── smoke/
 │   └── tools/
-│       └── boj-get-policy-rates.tool.test.ts
+│       ├── boj-get-policy-rates.tool.test.ts
+│       └── boj-policy-meetings.tool.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

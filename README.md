@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/bank-of-japan-mcp-server</h1>
-  <p><b>Search Bank of Japan statistics and retrieve time series, Tankan surveys, and policy rates via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools (+1 opt-in) · 1 Skill</div>
+  <p><b>Search Bank of Japan statistics, Tankan surveys, monetary policy meetings and JGB yields via MCP. STDIO or Streamable HTTP.</b>
+  <div>8 Tools (+1 opt-in) · 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/bank-of-japan-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/bank-of-japan-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/bank-of-japan-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Statistics from the Bank of Japan's Time-Series Data Search, across all 50 of its databases. Search series metadata in English or Japanese, pull observations at each series' published frequency, select Tankan survey series by industry and firm size, and read realized overnight call rates alongside the basic discount and loan rate. Large observation windows can be staged as DuckDB tables and queried with SQL. Runs as a stdio process, a local Streamable HTTP server, or the public hosted endpoint above, with no API key.
+Search all 50 Bank of Japan statistical databases in English or Japanese. Retrieve observations at their published frequency, compare Tankan forecasts with actuals, and check realized rates against the BOJ's announced guideline. Join daily Japanese government bond (JGB) yields from the Ministry of Finance to BOJ data in DuckDB. Use stdio, Streamable HTTP or the hosted endpoint above. No API key is required.
 
 ### Tools
 
@@ -38,8 +38,9 @@ Statistics from the Bank of Japan's Time-Series Data Search, across all 50 of it
 | `boj_search_series` | Find series by code or English and Japanese keywords, filtered by database and frequency |
 | `boj_get_series_observations` | Fetch observations by series code or database branch, at each series' native frequency |
 | `boj_get_tankan` | Retrieve Tankan survey observations by item, industry, firm size, and horizon |
-| `boj_get_policy_rates` | Get realized overnight call rates and the basic discount and loan rate with its change history |
-| `boj_list_reference` | Browse databases, layer paths, period formats, Tankan codes, policy-rate series, coverage gaps, and attribution |
+| `boj_get_policy_rates` | Compare the policy guideline with realized overnight rates, the deposit facility rate and the basic discount and loan rate |
+| `boj_get_jgb_yields` | Retrieve daily Ministry of Finance yields for 15 JGB maturities |
+| `boj_list_reference` | Browse databases, layer paths, period formats, Tankan codes, policy-rate series, meeting dates and documents, coverage gaps, and attribution |
 | `boj_dataframe_describe` | List staged tables, their columns, and each series' recorded and staged ranges |
 | `boj_dataframe_query` | Run one read-only SQL `SELECT` over staged tables |
 | `boj_dataframe_drop` | Remove a staged table. Opt-in via `BOJ_DATAFRAME_DROP_ENABLED=true` |
@@ -50,7 +51,9 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 ### `boj_search_series` <sub>tool</sub>
 
-- Each word in `query` can match part of a series code or its English or Japanese metadata. Exact codes rank first. Next come whole words in the English name (including a plural `s`), then word starts in the English name or category, then other substring matches. Within each tier, results follow database code and BOJ row order. Filter with `db`, `frequency` (a native code such as `M` or a BOJ label such as `MONTHLY`), and `active_only` (default `true`, which drops discontinued series). Up to 100 series per page (default 25), continued with `next_cursor`
+- Each word in `query` must match a code or English or Japanese metadata. A punctuated term such as `long-term` matches a phrase. Search also recognizes `&` and “and”, dotted initials, currency pairs such as `USD/JPY`, and abbreviations including `CGPI`, `SPPI`, `REER`, `NEER`, `BOP`, `IIP` and `FDI`. Check `notice` for expansions.
+- Exact codes rank first. Text matches move down if discontinued or if the recorded period ended more than 12 months before database publication (24 for annual and half-year series). Within each group, whole English name words (including a plural `s`) precede word starts in English names or categories, then other matches. Ties follow database and source order.
+- Filter with `db`, `frequency` (such as `M` or `MONTHLY`) and `active_only` (default `true`, excludes series marked discontinued). Each database and code counts once. `other_layers` lists additional hierarchy paths. Request up to 100 series per page (default 25) and continue with `next_cursor`.
 - Pass a returned `qualified_code`, such as `FM08'FXERD01`, directly to `boj_get_series_observations`. Both tools accept the typographic separators `’` and `＇` in qualified codes.
 - Unscoped searches leave out the Tankan database (`CO`) and report its matches in `excluded_co_matches`; set `db: "CO"` to search it, or use `boj_get_tankan`
 - Cold searches scoped by `db` or a qualified code wait up to 20 seconds for that database. Unscoped searches report missing catalogs immediately. Retry `catalog_loading` with the same inputs while the downloads continue. `stale` lists databases served from an older generation.
@@ -61,7 +64,9 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 - Exactly one of `codes` (bare or qualified `DB'CODE` identifiers; the first 250 unique are resolved and the rest returned in `unprocessed_codes`) or `branch` (`db`, `layer` path, and `frequency` from `boj_list_reference`). Codes the catalog lacks land in `not_found`; a bare code shared by several databases fails as `ambiguous_code` with its qualified candidates
 - A bare 20-character Tankan code resolves in CO. Other bare codes resolve across the 49 non-CO databases. A qualified code needs only its named database.
-- `start_date` / `end_date` take `YYYY`, `YYYY-Hn`, `YYYY-Qn`, `YYYY-MM`, or `YYYY-MM-DD`, including lowercase `q` and `h`. Returned periods use each series' native frequency and calendar convention. `series_limit` sets series per roster page (default 1, cap 250) and `limit` the newest observations returned per series (default 25, cap 1,000)
+- `start_date` and `end_date` take `YYYY`, `YYYY-Hn`, `YYYY-Qn`, `YYYY-MM` or `YYYY-MM-DD`, including lowercase `q` and `h`. Periods follow each series' native frequency and calendar.
+- `series_limit` defaults to the number of distinct named codes up to ten, or one series for a branch. The cap is 250. `limit` sets the number of newest observations per series (default 25, cap 1,000).
+- On ready pages, look up the publication timestamp by `db` in `databases` and find the series’ `qualified_code` in each bilingual note’s `codes` list in `notes`. Read native bounds from `recorded_start` and `recorded_end`. These conventions also apply to Tankan.
 - A long collection returns `status: "collecting"` and a `cursor` to resend with the same inputs. DuckDB automatically stages a finished roster page when it overflows the inline preview. Set `stage: true` to stage a smaller window for SQL. Pass the returned `staged.canvas_id` to add another table to that canvas.
 - Without DuckDB, use `next_cursor` to read earlier observations inline. Use `next_selection_cursor` to move to the next roster page.
 
@@ -71,7 +76,8 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 - `{}` returns the business conditions DI (item `601`) for large manufacturers and nonmanufacturers, actual and forecast. `item`, `industries`, `sizes`, `horizons`, `series_type`, `frequency`, `aggregation`, and `detail_item` take BOJ codes or the published labels from `boj_list_reference` topic `tankan_codes`
 - On `invalid_tankan_dimension`, check `value` and `candidates`. Up to five matching labels include their codes and any codebook group. Use `total_candidates` to tell when to browse the full dimension.
-- Same date window, cursors, and staging as `boj_get_series_observations`, with `series_limit` defaulting to 4 (cap 25); each series carries its decoded `dimensions`
+- Uses the same date window, cursors and staging as `boj_get_series_observations`. The default roster has four series, with up to 250 per page. Each series carries decoded `dimensions`. Keep the first page's `unavailable` diagnostics. Later roster pages report `unavailable_count` instead.
+- Compare a quarterly forecast with the actual for the same quarter. Both observation tools include a `forecast_note` when the page contains a quarterly Tankan forecast.
 - For an unavailable selection, use a complete `aggregation`, `frequency`, and `series_type` tuple from `availableCombinations`. `availableAggregations` lists choices when changing aggregation alone resolves the selection. Check `discontinuedFrequencies` for historical coverage and `availableSeriesTypes` for alternatives at the requested frequency. For example, the predicted USD/JPY survey rate uses series type `D` (Average). Set `include_discontinued: true` to include discontinued series.
 
 ---
@@ -79,13 +85,23 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 ### `boj_get_policy_rates` <sub>tool</sub>
 
 - The latest daily uncollateralized overnight call rate (average, high, low), the latest monthly average, and the latest basic discount and loan rate, each with its own latest date and `qualified_code` for observation lookup
-- Basic-rate changes newest first, with the first observed rate as `baseline`; up to 100 per page (default 25), continued with `next_cursor`. Reads BOJ directly, so it answers before the catalog has loaded
+- Basic-rate changes newest first, with the first observed rate as `baseline`. Up to 100 per page (default 25), continued with `next_cursor`. Reads BOJ directly, so it answers before the catalog has loaded
+- Read the current `guideline`, `next_meeting` and `deposit_facility_rate` from the [BOJ home page](https://www.boj.or.jp/en/index.htm). If that page is unavailable, the time-series rates remain available.
+
+---
+
+### `boj_get_jgb_yields` <sub>tool</sub>
+
+- Select `maturities` such as `["2Y","10Y","30Y"]`. The default is `10Y`. The Ministry of Finance publishes 1Y through 10Y, then 15Y, 20Y, 25Y, 30Y and 40Y, in percent.
+- Use the observation date bounds and per-maturity `limit`. A dash means no quote. Set `include_nulls: true` to see those dates inline. Staged tables retain them.
+- Use `stage: true` for a short window or supply an existing `canvas_id`. On overflow, read the complete staged table or use `next_cursor` for earlier slices when DuckDB is unavailable. The current CSV wins when both files report a date.
 
 ---
 
 ### `boj_list_reference` <sub>tool</sub>
 
-- `topic`: `databases` (codes, names, categories, and per-database catalog status and counts), `layers` (requires `db`; the bilingual hierarchy headers a `branch` is built from), `frequencies`, `tankan_codes` (optional `dimension`), `policy_rates`, `coverage_gaps`, or `attribution`
+- `topic`: `databases` (codes, names, categories, and per-database catalog status and counts), `layers` (requires `db`; the bilingual hierarchy headers a `branch` is built from), `frequencies`, `tankan_codes` (optional `dimension`), `policy_rates`, `policy_meetings`, `coverage_gaps`, or `attribution`
+- `policy_meetings` pages the schedule and archive newest first. Each meeting includes its dates, statement links and document releases. A scheduled release may have a date without a link. A date still to be announced is unknown.
 - Each header includes BOJ's five `layer` coordinates and a trimmed `path`. Pass `path` as `layer` to browse its immediate children or as `branch.layer` to retrieve observations. For example, `{"topic":"layers","db":"PR01","layer":[1,1]}` lists the children of `[1,1]`. Omit `layer` to page all headers in source order.
 - Up to 100 entries per page (default 25), continued with `next_cursor`; `db` applies only to `layers` and `dimension` only to `tankan_codes`
 
@@ -95,6 +111,8 @@ The [Bank of Japan guide](./skills/bank-of-japan-guide/SKILL.md) covers catalog 
 
 - `canvas_id` from a `staged` result, optionally narrowed to one `table_name`
 - Columns, row and series counts, expiry, and a manifest with each series' `qualified_code` and recorded and staged ranges. Manifests page at up to 100 entries (default 25), continued with the table's `next_cursor` and its `table_name`.
+- Join on `period_start` and `period_end` (inclusive SQL dates). Daily and weekly series use their observation date for both. Tankan tables add nullable labels for `item`, `series_type`, `aggregation`, `industry`, `size`, `horizon` and `detail_item`.
+- A manifest entry with `db: "MOF"` uses a maturity as its `code`. Pass that code in `maturities` to `boj_get_jgb_yields`.
 
 ---
 
@@ -120,14 +138,14 @@ BOJ-specific:
 - One queue paces every BOJ request, catalog downloads included, at least 2 seconds apart, so loading the whole catalog cold takes a while
 - BOJ republishes its catalog at 09:00 JST (00:00 UTC). The HTTP server refreshes the local copy daily at 00:01 UTC, and a result answered from a copy older than the current BOJ day names those databases in `stale`
 - Native installs (npm, Docker) stage observation windows in DuckDB for SQL; the Claude Desktop `.mcpb` bundle runs with the canvas off and continues observations inline
-- BOJ's API carries no Japanese Government Bond yields and no announced policy target. `boj_list_reference` topic `coverage_gaps` points to the [Ministry of Finance JGB yield series](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm) and the [BOJ Monetary Policy Meetings archive](https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm)
+- The [BOJ schedule and archive](https://www.boj.or.jp/en/mopo/mpmsche_minu/index.htm) supply meeting dates and release links. The [Ministry of Finance](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/index.htm) supplies daily yields.
 - For Japan’s CPI and GDP, `coverage_gaps` links to the [Statistics Bureau of Japan](https://www.stat.go.jp/english/data/cpi/index.html) and the [Cabinet Office’s national accounts](https://www.esri.cao.go.jp/en/sna/menu.html). A search for `consumer price index` can match rows in BOJ’s Corporate Goods Price Index.
 
 Agent-friendly output:
 
-- Provenance: every result carries BOJ's required `attribution`; series rows add their `lastUpdate` revision and catalog `publication` stamp, and observation results the `export_dates` of the BOJ exports they read
-- Series rows include `recorded_start` and `recorded_end` in native period labels. For quarterly Tankan data, BOJ’s compact `end` value `202603` means `2026-Q3`. An unavailable bound is `null`.
-- Exact counts and explicit gaps: `window_count`, `null_count`, and `returned_count` per series and per page; dated nulls stay in staged tables and come back inline with `include_nulls`; `not_found` holds only codes the catalog confirms absent
+- Each result credits its sources. BOJ observations report each series’ `lastUpdate`, page-level catalog publication times and the `export_dates` of the exports used. Dataframe operations credit the sources on the canvas before the operation.
+- Series rows include `recorded_start` and `recorded_end` in native period labels. In quarterly Tankan search results, BOJ’s compact `end` value `202603` means `2026-Q3`. An unavailable bound is `null`.
+- `window_count`, `null_count` and `returned_count` distinguish dated gaps from omitted observations. `not_found` holds only confirmed missing codes.
 - Disclosed caps: observation and dataframe results report requested and applied limits, and search, reference, and policy results add a notice when a page size is capped
 - Typed states: `status` (`ready`, `collecting`, `catalog_loading`, `catalog_unavailable`), with the collection `cursor`, inline `next_cursor`, and roster `next_selection_cursor` kept separate
 
@@ -189,7 +207,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install**:
 
@@ -243,7 +261,7 @@ The image defaults to HTTP transport and stateless session mode, logs to `/var/l
 | `src/index.ts` | `createApp()` entry point: tool registration, canvas setup, the daily HTTP catalog refresh, and shutdown. |
 | `src/catalog-cli.ts` | The `boj-catalog` command: `init`, `refresh`, and `verify`. |
 | `src/mcp-server/tools` | Tool definitions (`definitions/*.tool.ts`) and the catalog and observation schemas they share. |
-| `src/services` | Paced BOJ client, SQLite and flat-file catalogs, observation collection, Tankan codebook, policy-rate history, and DuckDB staging. |
+| `src/services` | Paced BOJ client, SQLite and flat-file catalogs, observation collection, Tankan codebook, policy pages, MOF yield curves, and DuckDB staging. |
 | `tests/` | Unit and fixture-backed integration tests. |
 
 ## Development guide
@@ -269,5 +287,7 @@ bun run test
 This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
 
 The Bank of Japan's terms govern reuse of its data. Its site notice requires source credit when copying data, and prior permission for commercial reproduction, designated materials, and images. See the [Time-Series Data Search site notice](https://www.stat-search.boj.or.jp/info/notice_en.html), [API notice](https://www.stat-search.boj.or.jp/info/api_notice_en.pdf), [API manual](https://www.stat-search.boj.or.jp/info/api_manual_en.pdf), and [Tankan codebook](https://www.stat-search.boj.or.jp/info/tankan_code_en.html).
+
+BOJ policy page text is credited to the [Bank of Japan](https://www.boj.or.jp/en/copyright.htm) and is not for commercial reproduction. JGB yields are processed from the Ministry of Finance, Japan, [historical](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/historical/jgbcme_all.csv) and [current](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv) CSV files under its [Public Data License 1.0 notice](https://www.mof.go.jp/english/notice.htm).
 
 > This service uses the API provided by the "Bank of Japan Time-Series Data Search." The Bank of Japan does not guarantee the content of the service.

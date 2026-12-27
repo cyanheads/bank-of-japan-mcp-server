@@ -6,6 +6,7 @@ import { openSqliteHandle, type SqliteHandle } from '@cyanheads/mcp-ts-core/mirr
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, type MockInstance, vi } from 'vitest';
 import { bojSearchSeries } from '@/mcp-server/tools/definitions/boj-search-series.tool.js';
+import { searchTerms } from '@/services/boj-catalog-search.js';
 import { createSqliteCatalog } from '@/services/boj-catalog-sqlite.js';
 import { closeCatalog } from '@/services/boj-runtime.js';
 import {
@@ -122,13 +123,91 @@ it('keeps exact precedence, mixed tokens, and terminal pages on both result surf
   );
 });
 
+it('backfills folded metadata and alternative trigrams without refreshing a v2 catalog', async () => {
+  response = (db) =>
+    metadataResponse(db, [
+      metadataRow('SP', { NAME_OF_TIME_SERIES: 'Services–Producer Price Index' }),
+      metadataRow('XSPPI'),
+      metadataRow('LITERAL', { NAME_OF_TIME_SERIES: 'SPPI' }),
+    ]);
+  await catalog.replace('FM08', signal, true);
+  const generation = await catalog.generation('FM08');
+  await catalog.close();
+  handle.exec(`
+    DROP TRIGGER catalog_folded_fts_insert;
+    DROP TRIGGER catalog_folded_fts_update;
+    DROP TRIGGER catalog_folded_fts_delete;
+    DROP TABLE catalog_folded_fts;
+    ALTER TABLE catalog DROP COLUMN folded;`);
+  handle.exec('UPDATE schema_version SET version=2;');
+  const inspect = vi.fn((sql: SqliteHandle) => vi.spyOn(sql, 'prepare'));
+  observer.inspect = inspect;
+  catalog = await createSqliteCatalog(directory);
+  expect(await catalog.generation('FM08')).toEqual(generation);
+  expect(await search({ db: 'FM08', query: 'SPPI' })).toMatchObject({
+    total: 3,
+    series: [{ code: 'SP' }, { code: 'LITERAL' }, { code: 'XSPPI' }],
+  });
+  expect(
+    handle
+      .prepare('SELECT rowid FROM catalog_folded_fts WHERE catalog_folded_fts MATCH ?')
+      .all('"services producer"'),
+  ).toHaveLength(1);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  if (!generation) throw new Error('Expected migrated generation.');
+  const terms = searchTerms('sppi').terms;
+  const large = { ...generation, count: 10000 };
+  expect(await catalog.rank(large, { terms }, signal)).toMatchObject({
+    whole: [1, 3],
+    substring: [2],
+  });
+  expect(await catalog.select(large, { terms, uniqueCodes: true }, 0, 0, signal)).toEqual({
+    rows: [],
+    total: 3,
+  });
+  const reader = inspect.mock.calls[0]?.[0];
+  if (!reader) throw new Error('Expected a reopened connection.');
+  const queries = vi
+    .mocked(reader.prepare)
+    .mock.calls.map(([sql]) => sql)
+    .filter((sql) => sql.includes('catalog_folded_fts MATCH'));
+  expect(queries).toHaveLength(2);
+  for (const sql of queries) {
+    const scope = ['FM08', generation.id];
+    const details = reader
+      .prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(
+        ...scope,
+        '"sppi" OR "services producer price index"',
+        ...scope,
+        ...scope,
+        '"SPPI"',
+        ...scope,
+        ...scope,
+        'SPPI',
+        'sppi',
+        'services producer price index',
+      )
+      .map(({ detail }) => detail);
+    expect(details).toContainEqual(expect.stringContaining('SEARCH r USING INTEGER PRIMARY KEY'));
+    for (const index of ['catalog_folded_fts', 'catalog_code_fts'])
+      expect(details).toContainEqual(expect.stringContaining(`${index} VIRTUAL TABLE INDEX`));
+  }
+  await catalog.verify();
+});
+
 it('backfills the code trigram index on an existing catalog, preserving its generation', async () => {
   await catalog.replace('FM08', signal, true);
   const generation = await catalog.generation('FM08');
   if (!generation) throw new Error('Expected a published catalog.');
   await catalog.close();
-  // Re-create a version 1 fixture by removing only version 2 schema objects.
+  // Re-create a version 1 fixture by removing later schema objects.
   handle.exec(`
+    DROP TRIGGER IF EXISTS catalog_folded_fts_insert;
+    DROP TRIGGER IF EXISTS catalog_folded_fts_update;
+    DROP TRIGGER IF EXISTS catalog_folded_fts_delete;
+    DROP TABLE IF EXISTS catalog_folded_fts;
+    ALTER TABLE catalog DROP COLUMN folded;
     DROP TRIGGER IF EXISTS catalog_code_fts_insert;
     DROP TRIGGER IF EXISTS catalog_code_fts_update;
     DROP TRIGGER IF EXISTS catalog_code_fts_delete;
@@ -138,9 +217,9 @@ it('backfills the code trigram index on an existing catalog, preserving its gene
     WITH RECURSIVE filler(ordinal) AS (
       VALUES (5) UNION ALL SELECT ordinal + 1 FROM filler WHERE ordinal < 10000
     )
-    INSERT INTO catalog (id, db, generation, ordinal, code, frequency, search)
+    INSERT INTO catalog (id, db, generation, ordinal, code, frequency, search, payload)
     SELECT 'FILLER-' || ordinal, 'FM08', (SELECT generation FROM catalog WHERE id = 'FM08'),
-      ordinal, 'FILLER', 'M', 'unrelated' FROM filler;
+      ordinal, 'FILLER', 'M', 'unrelated', json_set((SELECT payload FROM catalog WHERE ordinal=1),'$.name','unrelated','$.code','FILLER','$.ordinal',ordinal) FROM filler;
     UPDATE catalog SET payload = json_set(payload, '$.count', 10000) WHERE id = 'FM08';
   `);
   const inspect = vi.fn((sql: SqliteHandle) => vi.spyOn(sql, 'prepare'));

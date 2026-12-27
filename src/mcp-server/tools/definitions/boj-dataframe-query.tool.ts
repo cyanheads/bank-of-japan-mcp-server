@@ -6,10 +6,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { withBojCanvas } from '@/services/boj-canvas.js';
+import { canvasAttribution, withBojCanvas } from '@/services/boj-canvas.js';
 import { decodeBojCanvasCursor, encodeBojCanvasCursor } from '@/services/boj-canvas-cursor.js';
 import { analyzeBojCanvasSql } from '@/services/boj-canvas-sql.js';
-import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 import { optionalText } from '../boj-schemas.js';
 
 const maxSqlLength = 65_536;
@@ -18,7 +17,7 @@ const queryTimeoutMs = 30_000;
 /** Query a staged BOJ observation window or join windows on the same canvas. */
 export const bojDataframeQuery = tool('boj_dataframe_query', {
   description:
-    'Run one read-only SELECT, optionally with CTEs, over staged BOJ tables. Use boj_dataframe_describe to discover table and column names. Give result columns distinct names and add a top-level ORDER BY with deterministic tie-breakers to page results.',
+    'Run one read-only SELECT, optionally with CTEs, over staged BOJ and JGB tables. Use boj_dataframe_describe to discover table and column names. Give result columns distinct names and add a top-level ORDER BY with deterministic tie-breakers to page results.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     canvas_id: CanvasIdSchema,
@@ -60,7 +59,7 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
       .string()
       .optional()
       .describe('How to retrieve the remaining rows of an unordered query.'),
-    attribution: z.string().describe('Bank of Japan source credit.'),
+    attribution: z.string().describe('Source credits for all tables on the canvas.'),
   }),
   errors: [
     {
@@ -129,7 +128,7 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
       return await withBojCanvas(
         input.canvas_id,
         ctx,
-        async (instance, _manifests, generation) => {
+        async (instance, manifests, generation) => {
           const request = [
             'sql',
             instance.tenantId,
@@ -145,12 +144,28 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
               : `SELECT * FROM (\n${statement}\n) AS boj_result LIMIT ${limit + 1} OFFSET ${offset}`,
             { denySystemCatalogs: true, signal, rowLimit: limit },
           );
-          // DuckDB renames duplicates in derived tables. Check the original projection before minting a cursor.
-          if (
-            offset === 0 &&
-            new Set(page.columns.map((name) => name.toLowerCase())).size !== page.columns.length
-          ) {
-            throw ctx.fail('duplicate_column_alias', 'SQL result column names must be unique.');
+          if (offset === 0) {
+            /**
+             * The driver labels a second x as x:1, but a derived table uses x_1.
+             * Check only suspect projections against the continuation shape. A caller
+             * can also explicitly choose "x:1", in which case both shapes agree.
+             */
+            const names = new Set(page.columns.map((name) => name.toLowerCase()));
+            const suspect = page.columns.some(
+              (name) => name.endsWith(':1') && names.has(name.slice(0, -2).toLowerCase()),
+            );
+            const wrapped = suspect
+              ? await instance.query(`SELECT * FROM (\n${statement}\n) AS boj_result LIMIT 0`, {
+                  denySystemCatalogs: true,
+                  signal,
+                })
+              : undefined;
+            if (
+              names.size !== page.columns.length ||
+              wrapped?.columns.some((name, i) => name !== page.columns[i])
+            ) {
+              throw ctx.fail('duplicate_column_alias', 'SQL result column names must be unique.');
+            }
           }
           const hasMore = page.truncated === true;
           return {
@@ -167,7 +182,7 @@ export const bojDataframeQuery = tool('boj_dataframe_query', {
                 : {
                     hint: 'Add a top-level ORDER BY with unique tie-breakers or narrow the query, then run it again.',
                   })),
-            attribution: BOJ_ATTRIBUTION,
+            attribution: canvasAttribution(manifests),
           };
         },
         signal,

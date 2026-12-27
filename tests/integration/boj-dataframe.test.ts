@@ -229,6 +229,8 @@ it('describes ordered column types and paginates a manifest containing an empty 
     ['frequency', 'VARCHAR'],
     ['period', 'VARCHAR'],
     ['value', 'DOUBLE'],
+    ['period_start', 'DATE'],
+    ['period_end', 'DATE'],
   ]);
   const cursor = table?.next_cursor ?? '';
   const last = resultPayload(
@@ -443,6 +445,43 @@ it('notes unordered overflow when a nested ORDER BY does not order the output', 
   });
   expect(response).not.toHaveProperty('next_cursor');
 });
+
+it('keeps distinct aliases that look like DuckDB duplicate suffixes stable across pages', async () => {
+  const { canvas_id, table_name } = await stage();
+  const sql = `SELECT period AS x, value AS "x:1" FROM ${table_name} ORDER BY period`;
+  const read = async (cursor?: string) =>
+    resultPayload(
+      await runToolContract(
+        bojDataframeQuery,
+        { canvas_id, sql, limit: 1, cursor },
+        { context: tenant },
+      ),
+      bojDataframeQuery.output.parse,
+    );
+  const first = await read();
+  expect(first.rows).toEqual([{ x: '2026-01', 'x:1': 150 }]);
+  expect((await read(first.next_cursor)).rows).toEqual([{ x: '2026-02', 'x:1': null }]);
+});
+
+it.each(['period, period', 'value AS x, period AS x', 'period AS "x:7", value AS "x:7"'])(
+  'rejects repeated names before issuing a cursor for %s',
+  async (projection) => {
+    const { canvas_id, table_name } = await stage();
+    expectToolError(
+      await runToolContract(
+        bojDataframeQuery,
+        {
+          canvas_id,
+          sql: `SELECT ${projection} FROM ${table_name} ORDER BY period`,
+          limit: 1,
+        },
+        { context: tenant },
+      ),
+      'duplicate_column_alias',
+      'distinct aliases',
+    );
+  },
+);
 
 it('rejects ambiguous result names and malformed SELECT input', async () => {
   const { canvas_id, table_name } = await stage();

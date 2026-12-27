@@ -11,8 +11,10 @@ import {
   normalizeSearch,
   qualifiedCode,
   refreshDay,
+  type SearchSeries,
   type SeriesMetadata,
 } from './boj-catalog-model.js';
+import { rankOrder, searchTerms } from './boj-catalog-search.js';
 import { createSqliteCatalog, nativeCatalogUnavailable } from './boj-catalog-sqlite.js';
 import { BOJ_DATABASES } from './boj-databases.js';
 import { fingerprint } from './boj-pagination.js';
@@ -101,7 +103,8 @@ const TANKAN_TUPLES = TANKAN_AGGREGATIONS.flatMap((aggregation) =>
 );
 const QUALIFIED_CODE = /^([A-Za-z0-9]+)['’＇]([^\s,'’＇]+)$/u;
 const BARE_CODE = /^[^\s,'’＇]+$/u;
-const TANKAN_CODE = /^TK99[A-Z0-9]{16}$/;
+/** Bare Tankan identifiers resolve exclusively in CO. */
+export const TANKAN_CODE = /^TK99[A-Z0-9]{16}$/;
 
 /** Canonicalize identifier spelling without changing literal search terms. */
 export function normalizeQualifiedCode(value: string): string | undefined {
@@ -353,21 +356,26 @@ export function createBojCatalog() {
           },
         );
       }
-      const exact = qualified?.code ?? query?.toUpperCase();
-      const tokens = query ? normalizeSearch(query).split(/\s+/u).filter(Boolean) : [];
+      const current = !input.order || input.order === 'ranked';
+      const exact = qualified?.code ?? (current ? query?.normalize('NFKC') : query)?.toUpperCase();
+      const { terms, expanded } =
+        current && query && !qualified ? searchTerms(query) : { terms: [], expanded: [] };
+      const tokens = !current && query ? normalizeSearch(query).split(/\s+/u).filter(Boolean) : [];
       const prepared = await prepare(database ? [database] : GLOBAL_SEARCH_CODES, signal, {
         global: !database,
       });
-      if ('status' in prepared) return prepared;
+      if ('status' in prepared) return { ...prepared, expanded };
       const { store, snapshots } = prepared;
       const filter = {
         activeOnly: input.activeOnly,
         frequency: input.frequency,
         exact,
         tokens,
+        terms,
+        uniqueCodes: current,
         ...(input.order === 'metadata' && { metadataOnly: true }),
       };
-      const rows: SeriesMetadata[] = [];
+      const rows: SearchSeries[] = [];
       let remainingOffset = input.offset;
       let total = 0;
       const passOrder: CatalogFilter['exactMode'][] = qualified
@@ -377,13 +385,13 @@ export function createBojCatalog() {
           : [undefined];
       const passes = passOrder.map((exactMode) => ({ ...filter, ...(exactMode && { exactMode }) }));
       for (const pass of passes) {
-        if (input.order === 'ranked' && pass.exactMode !== 'only' && rows.length < input.limit) {
+        if (terms.length && pass.exactMode !== 'only' && rows.length < input.limit) {
           const databases = [];
           for (const snapshot of snapshots) {
             databases.push({ snapshot, ranks: await store.rank(snapshot, pass, signal) });
           }
           // Rank globally, then keep database and publication order inside each tier.
-          for (const tier of ['whole', 'prefix', 'substring'] as const) {
+          for (const tier of rankOrder) {
             for (const { snapshot, ranks } of databases) {
               const matches = ranks[tier];
               const ordinals = matches.slice(
@@ -413,6 +421,13 @@ export function createBojCatalog() {
           remainingOffset = Math.max(0, remainingOffset - page.total);
         }
       }
+      if (current && rows.length) {
+        const byDb = Map.groupBy(rows, (row) => row.db);
+        for (const snapshot of snapshots) {
+          const page = byDb.get(snapshot.db);
+          if (page) await store.addLayers(snapshot, page, signal);
+        }
+      }
       let excludedCoMatches: number | null = null;
       let excludedCoStatus: 'complete' | 'pending' | 'unavailable' | 'not_applicable' =
         'not_applicable';
@@ -432,7 +447,14 @@ export function createBojCatalog() {
           enqueue('CO');
         }
       }
-      return { ...readyState(participating), rows, total, excludedCoMatches, excludedCoStatus };
+      return {
+        ...readyState(participating),
+        rows,
+        total,
+        excludedCoMatches,
+        excludedCoStatus,
+        expanded,
+      };
     },
 
     async resolveCodes(

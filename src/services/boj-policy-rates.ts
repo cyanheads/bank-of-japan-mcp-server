@@ -6,6 +6,7 @@
 import { serializationError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { qualifiedCode } from './boj-catalog-model.js';
 import { dataCodePage } from './boj-client.js';
+import { currentPolicy } from './boj-current-policy.js';
 import { checkGeneration, fingerprint, nextPosition, readPosition } from './boj-pagination.js';
 import type { NativeFrequency } from './boj-period.js';
 
@@ -36,8 +37,6 @@ export const POLICY_SERIES = [
   },
   { db: 'IR01', code: 'MADR1Z@D', frequency: 'D', name: 'Basic discount rate and basic loan rate' },
 ] as const;
-export const POLICY_GUIDELINE =
-  'The Bank of Japan sets the guideline for the uncollateralized overnight call rate in Monetary Policy Meeting statements. The database publishes the realized call rate and has no guideline series.';
 
 async function loadRates(
   db: string,
@@ -85,11 +84,7 @@ async function latestRates(
 }
 
 /** The first recorded rate establishes a baseline; each subsequent change is dated from its first differing observation. */
-export async function getPolicyRates(
-  limit: number,
-  cursor: string | undefined,
-  signal: AbortSignal,
-) {
+async function rateHistory(limit: number, cursor: string | undefined, signal: AbortSignal) {
   const selection = fingerprint(['policy_rates', limit]);
   const position = readPosition(cursor, selection);
   const now = new Date();
@@ -158,6 +153,16 @@ export async function getPolicyRates(
     total: changes.length,
     has_more: next !== null,
     next_cursor: next,
-    guideline: POLICY_GUIDELINE,
   };
+}
+
+/** Leave two seconds of a minute for delivery without cutting short the rate exports. */
+export async function getPolicyRates(
+  limit: number,
+  cursor: string | undefined,
+  caller: AbortSignal,
+) {
+  const deadlineMs = performance.now() + 58_000;
+  const rates = await rateHistory(limit, cursor, caller);
+  return { ...rates, ...(await currentPolicy(caller, deadlineMs - performance.now())) };
 }

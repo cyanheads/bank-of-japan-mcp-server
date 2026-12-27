@@ -7,7 +7,6 @@ import { disabledTool, tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { dropBojCanvasTable } from '@/services/boj-canvas.js';
-import { BOJ_ATTRIBUTION } from '@/services/boj-databases.js';
 
 /** Destructive definition, advertised only when the deployment opts in. */
 export const bojDataframeDrop = tool('boj_dataframe_drop', {
@@ -26,7 +25,7 @@ export const bojDataframeDrop = tool('boj_dataframe_drop', {
     canvas_id: CanvasIdSchema,
     table_name: z.string().describe('Name of the requested table.'),
     removed: z.boolean().describe('Whether the table existed and was removed.'),
-    attribution: z.string().describe('Bank of Japan source credit.'),
+    attribution: z.string().describe('Source credits for the canvas before removal.'),
   }),
   errors: [
     {
@@ -41,8 +40,7 @@ export const bojDataframeDrop = tool('boj_dataframe_drop', {
     return {
       canvas_id: input.canvas_id,
       table_name: input.table_name,
-      removed: await dropBojCanvasTable(input.canvas_id, input.table_name, ctx),
-      attribution: BOJ_ATTRIBUTION,
+      ...(await dropBojCanvasTable(input.canvas_id, input.table_name, ctx)),
     };
   },
   format: (result) => [{ type: 'text', text: JSON.stringify(result) }],
